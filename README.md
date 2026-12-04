@@ -20,7 +20,7 @@ Metrik utama adalah **Revenue** (`line_total`, nilai pesanan). Bukan laba dan bu
 ```
 .
 ├── core/
-│   ├── mock.py           # generator data contoh (bentuknya sama dengan data backend)
+│   ├── mock.py           # generator data contoh (bentuknya kurang lebih sama dengan data backend)
 │   ├── data_source.py    # satu-satunya pintu data: mock atau HTTP ke Express
 │   └── calculations.py   # fungsi hitung murni (DataFrame masuk, hasil keluar)
 ├── dashboard/
@@ -31,7 +31,6 @@ Metrik utama adalah **Revenue** (`line_total`, nilai pesanan). Bukan laba dan bu
 └── .env.example
 ```
 
-`core/` tidak tahu soal Streamlit. Nanti FastAPI (untuk React) bisa memakai fungsi yang sama, jadi hitungannya cukup ditulis sekali.
 
 ## Cara menjalankan
 
@@ -114,40 +113,3 @@ $env:EXPRESS_TOKEN="isi_token_jika_ada"
 streamlit run dashboard/app.py
 ```
 
-### Kontrak endpoint yang dibutuhkan dari backend
-
-`GET {EXPRESS_URL}/reports/order-items` mengembalikan array JSON, satu objek per baris `order_items`:
-
-| Field | Sumber | Catatan |
-|---|---|---|
-| order_id | orders.id | |
-| order_code | orders.order_code | |
-| order_date | orders.order_date | format `YYYY-MM-DD` |
-| status | orders.status | |
-| produk | products.name | boleh null |
-| teknik | product_print_configs.name | boleh null |
-| material | order_items.material | boleh null |
-| is_grosir_applied | order_items.is_grosir_applied | boolean |
-| quantity | order_items.total_qty | angka |
-| line_total | order_items.line_total | angka |
-
-Join: `order_items` JOIN `orders`, lalu LEFT JOIN `products` dan `product_print_configs`.
-Parameter `start` dan `end` (opsional) memfilter `orders.order_date`.
-
-Kalau bentuk data dari backend nanti berbeda, cukup ubah mapping di `core/data_source.py`. Kode chart tidak perlu disentuh.
-
-## Hal yang perlu disesuaikan
-
-- **Nilai status pesanan:** `DEFAULT_EXCLUDED_STATUS` di `core/calculations.py` saat ini `("cancelled",)`. Ganti sesuai nilai asli di database, kalau tidak pesanan batal ikut terhitung ke revenue.
-- **Data contoh:** bagian "Asumsi" di atas `core/mock.py` (daftar produk, teknik, status) bisa diubah supaya mirip data asli.
-- **Cache:** data di-cache 5 menit. Tombol "Refresh data" di sidebar untuk mengambil ulang.
-
-## Troubleshooting
-
-| Masalah | Penyebab / solusi |
-|---|---|
-| `ModuleNotFoundError: No module named 'core'` | Jalankan dari folder root, bukan dari dalam `dashboard/` |
-| `TypeError` terkait `width` atau `use_container_width` | Versi Streamlit terlalu lama. `pip install -U streamlit` |
-| Gagal mengambil data dari backend | Cek `EXPRESS_URL`, backend sudah jalan, token benar, dan endpoint bisa diakses dari mesin ini |
-| Grafik kosong | Filter terlalu ketat, atau semua pesanan berstatus yang dikecualikan |
-| Angka revenue terlihat aneh (string) | Postgres `numeric` kadang dikirim sebagai string. Sudah dikonversi di `data_source.py`, tapi pastikan field bukan teks non-angka |
