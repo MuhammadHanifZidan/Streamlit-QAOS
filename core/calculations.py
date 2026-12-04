@@ -6,6 +6,16 @@ import pandas as pd
 UNKNOWN = "Tidak diketahui"
 CATEGORY_COLS = ["produk", "teknik", "material"]
 DEFAULT_EXCLUDED_STATUS = ("cancelled",)   # <- sesuaikan dgn nilai status asli
+STATUS_LABELS = {                          # urutan = urutan tampil di chart status
+    "draft": "Draft",
+    "confirmed": "Dikonfirmasi",
+    "production": "Produksi",
+    "finished": "Selesai",
+    "cancelled": "Dibatalkan",
+}
+WAITING_STATUS = ("draft", "confirmed")    # belum masuk produksi
+PRODUCTION_STATUS = ("production",)
+ACTIVE_STATUS = WAITING_STATUS + PRODUCTION_STATUS
 
 
 def clean(df: pd.DataFrame) -> pd.DataFrame:
@@ -88,3 +98,108 @@ def treemap(d: pd.DataFrame, metric: str = "line_total") -> list[dict]:
     g = d.groupby(["produk", "material"])[metric].sum().reset_index()
     g = g[g[metric] > 0].rename(columns={metric: "value"})
     return g.to_dict("records")
+
+
+# ---------- tab Ringkasan (Alternatif) ----------
+def pct_change(current: float, previous: float | None) -> float | None:
+    """Perubahan dalam persen. None kalau pembanding 0/tidak ada (tidak bisa dibagi)."""
+    if not previous:
+        return None
+    return (current - previous) / previous * 100
+
+
+def previous_period(start, end) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Periode pembanding dengan panjang hari yang sama, tepat sebelum `start` (inklusif)."""
+    start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+    n_days = (end - start).days + 1
+    prev_end = start - pd.Timedelta(days=1)
+    return prev_end - pd.Timedelta(days=n_days - 1), prev_end
+
+
+def kpi_comparison(df: pd.DataFrame, start, end, status=None, produk=None, teknik=None) -> dict:
+    """KPI periode terpilih vs periode sebelumnya (filter lain sama)."""
+    current = kpi(apply_filters(df, start, end, status, produk, teknik))
+    prev_start, prev_end = previous_period(start, end)
+    previous = kpi(apply_filters(df, prev_start, prev_end, status, produk, teknik))
+    return {
+        "current": current,
+        "previous": previous,
+        "change_pct": {k: pct_change(current[k], previous[k]) for k in current},
+        "previous_start": prev_start,
+        "previous_end": prev_end,
+    }
+
+
+def _orders(d: pd.DataFrame) -> pd.DataFrame:
+    """Satu baris per pesanan (status melekat di level pesanan)."""
+    return d.drop_duplicates("order_id")
+
+
+def status_summary(d: pd.DataFrame) -> list[dict]:
+    """Jumlah pesanan unik per status + persentase. Urut sesuai STATUS_LABELS."""
+    if d.empty:
+        return []
+    s = _orders(d)["status"].value_counts()
+    order = [k for k in STATUS_LABELS if k in s.index] + sorted(k for k in s.index if k not in STATUS_LABELS)
+    total = int(s.sum())
+    return [{"status": k, "label": STATUS_LABELS.get(k, str(k)), "value": int(s[k]),
+             "pct": s[k] / total * 100} for k in order]
+
+
+def pipeline_kpi(d: pd.DataFrame) -> dict:
+    """Pesanan yang masih berjalan: sedang produksi & menunggu produksi (draft/confirmed)."""
+    counts = _orders(d)["status"].value_counts()
+    n = {k: int(counts.get(k, 0)) for k in ACTIVE_STATUS}
+    produksi = sum(n[k] for k in PRODUCTION_STATUS)
+    menunggu = sum(n[k] for k in WAITING_STATUS)
+    aktif = produksi + menunggu
+    return {
+        "dalam_produksi": produksi,
+        "menunggu_produksi": menunggu,
+        "draft": n["draft"],
+        "confirmed": n["confirmed"],
+        "total_aktif": aktif,
+        "pct_produksi_dari_aktif": produksi / aktif * 100 if aktif else 0.0,
+    }
+
+
+def recent_trend(d: pd.DataFrame, months: int = 6) -> dict:
+    """Revenue bulanan N bulan terakhir + total & pertumbuhan vs N bulan sebelumnya."""
+    t = sales_trend(d)
+    points = t[-months:]
+    prev = t[-2 * months:-months] if len(t) >= 2 * months else []
+    total = float(sum(p["value"] for p in points))
+    prev_total = float(sum(p["value"] for p in prev)) if prev else None
+    return {"points": points, "total": total, "previous_total": prev_total,
+            "change_pct": pct_change(total, prev_total)}
+
+
+def daily_activity(d: pd.DataFrame, days: int = 7, end=None) -> list[dict]:
+    """Jumlah pesanan & revenue per hari untuk `days` hari terakhir s/d `end`
+    (default: tanggal pesanan terakhir). Hari tanpa pesanan tetap muncul (0)."""
+    if end is None:
+        if d.empty:
+            return []
+        end = d["order_date"].max()
+    end = pd.Timestamp(end).normalize()
+    idx = pd.date_range(end - pd.Timedelta(days=days - 1), end, freq="D")
+    w = d[(d["order_date"] >= idx[0]) & (d["order_date"] < end + pd.Timedelta(days=1))]
+    day = w["order_date"].dt.normalize()
+    orders = w.groupby(day)["order_id"].nunique().reindex(idx, fill_value=0)
+    revenue = w.groupby(day)["line_total"].sum().reindex(idx, fill_value=0.0)
+    return [{"date": p.strftime("%Y-%m-%d"), "orders": int(orders[p]), "revenue": float(revenue[p])}
+            for p in idx]
+
+
+def product_popularity(d: pd.DataFrame, metric: str = "orders") -> list[dict]:
+    """Kontribusi tiap produk (persen, total 100%). metric: 'orders' | 'quantity' | 'line_total'.
+    'orders' = jumlah pesanan yang memuat produk tsb; pesanan multi-produk dihitung di tiap produknya."""
+    if d.empty:
+        return []
+    if metric == "orders":
+        s = d.groupby("produk")["order_id"].nunique()
+    else:
+        s = d.groupby("produk")[metric].sum()
+    s = s[s > 0].sort_values(ascending=False)
+    total = s.sum()
+    return [{"label": str(k), "value": float(v), "pct": float(v / total * 100)} for k, v in s.items()]
