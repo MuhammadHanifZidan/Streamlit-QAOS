@@ -92,3 +92,118 @@ def test_mock_end_to_end():
     assert c.kpi(d)["total_revenue"] > 0
     assert abs(sum(x["value"] for x in c.sales_trend(d)) - d["line_total"].sum()) < 1
     assert abs(sum(x["value"] for x in c.treemap(d)) - d["line_total"].sum()) < 1
+
+
+# ---------- tab Ringkasan (Alternatif) ----------
+def test_pct_change():
+    assert c.pct_change(120, 100) == 20.0
+    assert c.pct_change(50, 100) == -50.0
+    assert c.pct_change(10, 0) is None and c.pct_change(10, None) is None
+
+
+def test_previous_period_same_length():
+    ps, pe = c.previous_period("2025-02-01", "2025-02-28")   # 28 hari
+    assert pe == pd.Timestamp("2025-01-31")
+    assert ps == pd.Timestamp("2025-01-04")
+    assert (pe - ps).days + 1 == 28
+
+
+def test_kpi_comparison():
+    df = _df([
+        dict(order_id=1, order_date="2025-01-15", quantity=1, line_total=100.0),   # periode lalu
+        dict(order_id=2, order_date="2025-02-10", quantity=1, line_total=100.0),
+        dict(order_id=3, order_date="2025-02-20", quantity=1, line_total=50.0),
+        dict(order_id=4, order_date="2025-01-20", quantity=1, line_total=999.0, status="cancelled"),
+    ])
+    r = c.kpi_comparison(df, "2025-02-01", "2025-02-28")
+    assert r["current"]["total_revenue"] == 150.0
+    assert r["previous"]["total_revenue"] == 100.0          # cancelled tidak ikut
+    assert r["change_pct"]["total_revenue"] == 50.0
+    assert r["change_pct"]["total_pesanan"] == 100.0
+    assert r["change_pct"]["avg_order_value"] == -25.0       # 75 vs 100
+
+
+def test_kpi_comparison_no_previous_data():
+    df = _df([dict(order_id=1, order_date="2025-02-10", quantity=1, line_total=100.0)])
+    r = c.kpi_comparison(df, "2025-02-01", "2025-02-28")
+    assert r["change_pct"]["total_revenue"] is None
+
+
+def test_status_summary_counts_unique_orders():
+    df = _df([
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, status="finished"),
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, status="finished"),
+        dict(order_id=2, order_date="2025-01-10", quantity=1, line_total=1.0, status="production"),
+        dict(order_id=3, order_date="2025-01-10", quantity=1, line_total=1.0, status="draft"),
+    ])
+    s = c.status_summary(c.apply_filters(df))
+    assert [x["status"] for x in s] == ["draft", "production", "finished"]   # urut STATUS_LABELS
+    assert [x["value"] for x in s] == [1, 1, 1]
+    assert s[1]["label"] == "Produksi"
+    assert abs(sum(x["pct"] for x in s) - 100) < 1e-9
+
+
+def test_pipeline_kpi():
+    df = _df([
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, status="production"),
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, status="production"),
+        dict(order_id=2, order_date="2025-01-10", quantity=1, line_total=1.0, status="confirmed"),
+        dict(order_id=3, order_date="2025-01-10", quantity=1, line_total=1.0, status="draft"),
+        dict(order_id=4, order_date="2025-01-10", quantity=1, line_total=1.0, status="finished"),
+    ])
+    p = c.pipeline_kpi(c.apply_filters(df))
+    assert p["dalam_produksi"] == 1 and p["menunggu_produksi"] == 2
+    assert p["draft"] == 1 and p["confirmed"] == 1 and p["total_aktif"] == 3
+    assert abs(p["pct_produksi_dari_aktif"] - 100 / 3) < 1e-9
+
+
+def test_recent_trend_growth():
+    rows = [dict(order_id=m, order_date=f"2025-{m:02d}-10", quantity=1, line_total=float(v))
+            for m, v in zip(range(1, 5), [10, 10, 20, 10])]
+    r = c.recent_trend(c.apply_filters(_df(rows)), months=2)
+    assert [p["period"] for p in r["points"]] == ["2025-03", "2025-04"]
+    assert r["total"] == 30.0 and r["previous_total"] == 20.0
+    assert r["change_pct"] == 50.0
+
+
+def test_recent_trend_not_enough_history():
+    df = _df([dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=10.0)])
+    r = c.recent_trend(c.apply_filters(df), months=6)
+    assert len(r["points"]) == 1 and r["change_pct"] is None
+
+
+def test_daily_activity_fills_empty_days():
+    df = _df([
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=10.0),
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=5.0),
+        dict(order_id=2, order_date="2025-01-07", quantity=1, line_total=7.0),
+        dict(order_id=3, order_date="2025-01-01", quantity=1, line_total=99.0),   # di luar 7 hari
+    ])
+    a = c.daily_activity(c.apply_filters(df), days=7)
+    assert [x["date"] for x in a][0] == "2025-01-04" and a[-1]["date"] == "2025-01-10"
+    assert len(a) == 7
+    assert a[-1]["orders"] == 1 and a[-1]["revenue"] == 15.0
+    assert sum(x["orders"] for x in a) == 2
+    assert c.daily_activity(c.apply_filters(df), days=3, end="2025-01-20")[-1]["orders"] == 0
+
+
+def test_product_popularity_sums_to_100():
+    df = _df([
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, produk="Kaos"),
+        dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=1.0, produk="Kaos"),
+        dict(order_id=2, order_date="2025-01-10", quantity=1, line_total=1.0, produk="Kaos"),
+        dict(order_id=2, order_date="2025-01-10", quantity=1, line_total=1.0, produk="Topi"),
+        dict(order_id=3, order_date="2025-01-10", quantity=1, line_total=1.0, produk="Hoodie"),
+    ])
+    p = c.product_popularity(c.apply_filters(df))
+    assert p[0]["label"] == "Kaos" and p[0]["value"] == 2.0     # order 1 tidak double count
+    assert p[0]["pct"] == 50.0
+    assert abs(sum(x["pct"] for x in p) - 100) < 1e-9
+
+
+def test_alt_tab_empty_inputs_do_not_crash():
+    d = c.apply_filters(generate_mock_order_items(), start="2100-01-01")
+    assert c.status_summary(d) == [] and c.product_popularity(d) == []
+    assert c.daily_activity(d) == []
+    assert c.pipeline_kpi(d)["pct_produksi_dari_aktif"] == 0.0
+    assert c.recent_trend(d)["points"] == [] and c.recent_trend(d)["change_pct"] is None
