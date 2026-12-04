@@ -67,13 +67,13 @@ def sales_trend(d: pd.DataFrame) -> list[dict]:
     return [{"period": p.strftime("%Y-%m"), "value": float(v)} for p, v in s.items()]
 
 
-def revenue_per_year(d: pd.DataFrame) -> list[dict]:
-    """Revenue per tahun. Tahun tanpa pesanan di tengah rentang tetap muncul (0)."""
+def orders_per_year(d: pd.DataFrame) -> list[dict]:
+    """Total pesanan unik per tahun. Tahun tanpa pesanan di tengah rentang tetap muncul (0)."""
     if d.empty:
         return []
-    s = d.groupby(d["order_date"].dt.year)["line_total"].sum()
-    s = s.reindex(range(int(s.index.min()), int(s.index.max()) + 1), fill_value=0.0)
-    return [{"period": str(y), "value": float(v)} for y, v in s.items()]
+    s = d.groupby(d["order_date"].dt.year)["order_id"].nunique()
+    s = s.reindex(range(int(s.index.min()), int(s.index.max()) + 1), fill_value=0)
+    return [{"period": str(y), "value": int(v)} for y, v in s.items()]
 
 
 def share_by(d: pd.DataFrame, col: str, metric: str = "quantity", top_n: int = 6) -> list[dict]:

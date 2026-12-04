@@ -131,11 +131,11 @@ with tab_main:
         show(fig)
 
     with right:
-        y = pd.DataFrame(calc.revenue_per_year(d))
-        y["juta"] = y["value"] / 1e6
-        fig = px.bar(y, x="period", y="juta", text_auto=".0f",
-                     title="Revenue per Tahun",
-                     labels={"period": "Tahun", "juta": "Revenue (juta Rp)"})
+        y = pd.DataFrame(calc.orders_per_year(d))
+        fig = px.bar(y, x="period", y="value", text_auto=True,
+                     title="Total Pesanan per Tahun",
+                     labels={"period": "Tahun", "value": "Total Pesanan"})
+        fig.update_traces(hovertemplate="%{x}<br>%{y:,} pesanan<extra></extra>")
         fig.update_xaxes(type="category")
         show(fig)
         if y["period"].iloc[-1] == str(pd.Timestamp.today().year):
