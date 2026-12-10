@@ -1,37 +1,73 @@
-"""Fungsi hitung murni: DataFrame masuk, DataFrame/dict/list keluar.
-Tidak tahu soal Streamlit maupun FastAPI. Metrik utama = REVENUE (line_total, nilai pesanan).
+"""Modul Perhitungan & Agregasi Analitik (Data Science Core Layer).
+
+Tujuan Modul:
+    Menyediakan fungsi hitung murni (pure functions): DataFrame masuk -> dict/list keluar.
+
+Keputusan Arsitektur Data Scientist (Kenapa dipisah dari `dashboard/`?):
+    1. Separation of Concerns: Memisahkan logika bisnis & matematika statistik dari kode
+       presentasi UI (Streamlit/HTML). Jika tampilan diubah atau diintegrasikan ke API lain,
+       rumus metrik tidak perlu ditulis ulang dan bebas risiko selisih hitung.
+    2. Testability: Fungsi murni tanpa dependensi UI dapat divalidasi secara otomatis
+       menggunakan unit test (`pytest`) untuk menjamin akurasi angka sebelum disajikan ke UMKM.
+    3. Pemilihan Metrik Utama (Revenue vs Profit): Metrik finansial utama menggunakan
+       Gross Revenue (`line_total` = nilai item pesanan), bukan Laba Bersih (Profit), karena
+       pencatatan operasional UMKM belum memuat Harga Pokok Produksi (HPP) per item. Sesuai
+       prinsip integritas data, kita tidak mengasumsikan margin fiktif agar analisis tetap faktual.
 """
 import pandas as pd
 
+# Konstanta standar untuk menangani missing values (NULL) pada data kategorikal
 UNKNOWN = "Tidak diketahui"
 CATEGORY_COLS = ["produk", "teknik", "material"]
-DEFAULT_EXCLUDED_STATUS = ("cancelled",)   # <- sesuaikan dgn nilai status asli
-STATUS_LABELS = {                          # urutan = urutan tampil di chart status
+
+# Keputusan DS: Pesanan berstatus 'cancelled' dikecualikan secara default agar tidak terjadi
+# overestimation (gelembung semu) pada perhitungan omzet maupun beban kapasitas produksi.
+DEFAULT_EXCLUDED_STATUS = ("cancelled",)
+
+# Urutan dictionary sengaja disusun mengikuti siklus hidup pesanan (order lifecycle)
+# dari hulu (draft) ke hilir (finished/cancelled) agar urutan kategori di grafik konsisten.
+STATUS_LABELS = {
     "draft": "Draft",
     "confirmed": "Dikonfirmasi",
     "production": "Produksi",
     "finished": "Selesai",
     "cancelled": "Dibatalkan",
 }
-WAITING_STATUS = ("draft", "confirmed")    # belum masuk produksi
-PRODUCTION_STATUS = ("production",)
+
+# Pengelompokan status operasional untuk memantau bottleneck antrean produksi (WIP / Pipeline)
+WAITING_STATUS = ("draft", "confirmed")    # pesanan masuk namun belum dikerjakan mesin/operator
+PRODUCTION_STATUS = ("production",)        # pesanan sedang dikerjakan di lantai produksi
 ACTIVE_STATUS = WAITING_STATUS + PRODUCTION_STATUS
 
 
 def clean(df: pd.DataFrame) -> pd.DataFrame:
-    """Rapikan tipe data & isi NULL pada kolom kategori."""
+    """Tahap Data Cleaning akhir: memastikan tipe data konsisten & menangani missing values.
+
+    Keputusan Data Scientist:
+    - Nilai kosong/NULL pada kolom kategori (`produk`, `teknik`, `material`) diimputasi menjadi
+      label eksplisit 'Tidak diketahui' (bukan di-drop dengan `dropna()`). Alasannya: membuang
+      baris yang kategorinya kosong akan ikut menghilangkan nilai transaksi (`line_total`) dan
+      kuantitas pesanan yang valid, sehingga total omzet menjadi tidak akurat.
+    - Menyalin DataFrame (`df.copy()`) agar fungsi bersifat immutable (tidak merusak data mentah di cache).
+    """
     d = df.copy()
     d["order_date"] = pd.to_datetime(d["order_date"])
     d["line_total"] = pd.to_numeric(d["line_total"], errors="coerce").fillna(0.0)
     d["quantity"] = pd.to_numeric(d["quantity"], errors="coerce").fillna(0).astype(int)
     for c in CATEGORY_COLS:
-        d[c] = d[c].astype("object").where(d[c].notna(), UNKNOWN)
+        s = d[c].astype("object").map(lambda v: v.strip() if isinstance(v, str) else v)
+        d[c] = s.where(s.notna() & (s != ""), UNKNOWN)
     return d
 
 
 def apply_filters(df, start=None, end=None, status=None, produk=None, teknik=None):
-    """status=None -> buang status default (cancelled). Kalau list -> pakai persis list itu.
-    start/end inklusif (tanggal)."""
+    """Terapkan filter analisis secara terpusat (periode tanggal inklusif, status, produk, teknik).
+
+    Catatan Teknis DS:
+    - Batas akhir tanggal (`end`) digeser `< end + 1 hari` agar transaksi yang memiliki jam
+      (timestamp selain 00:00:00) pada tanggal terakhir tetap terhitung penuh (inklusif).
+    - Jika `status=None`, otomatis membuang pesanan batal (`DEFAULT_EXCLUDED_STATUS`).
+    """
     d = clean(df)
     if status is None:
         d = d[~d["status"].isin(DEFAULT_EXCLUDED_STATUS)]
@@ -49,6 +85,15 @@ def apply_filters(df, start=None, end=None, status=None, produk=None, teknik=Non
 
 
 def kpi(d: pd.DataFrame) -> dict:
+    """Hitung 4 metrik utama (Key Performance Indicators): Pesanan, Revenue, Kuantitas, dan AOV.
+
+    Keputusan Data Scientist (Pencegahan Double-Counting):
+    - Granularitas tabel berada pada level rincian item/ukuran (`order_items`), di mana 1 nota
+      pesanan (`order_id`) bisa terdiri dari beberapa baris ukuran/produk.
+    - Oleh karena itu, `total_pesanan` WAJIB dihitung dengan `nunique("order_id")`, bukan `len(d)`.
+      Jika memakai `len(d)`, jumlah pesanan akan membengkak dan nilai Rata-rata Pesanan
+      (Average Order Value / AOV = Revenue / Total Pesanan) akan terdistorsi menjadi terlalu kecil.
+    """
     n_orders = int(d["order_id"].nunique())
     revenue = float(d["line_total"].sum())
     return {
@@ -60,7 +105,13 @@ def kpi(d: pd.DataFrame) -> dict:
 
 
 def sales_trend(d: pd.DataFrame) -> list[dict]:
-    """Revenue per bulan. Bulan tanpa pesanan tetap muncul dengan nilai 0."""
+    """Agregasi deret waktu (time-series) Revenue per bulan untuk grafik garis tren penjualan.
+
+    Keputusan Data Scientist:
+    - Menggunakan `resample("MS")` (Month Start) agar bulan di tengah rentang yang tidak memiliki
+      transaksi tetap muncul dengan nilai `0.0` (zero-filling). Dalam visualisasi time-series,
+      melewatkan bulan kosong akan memalsukan kemiringan garis tren dan menyembunyikan periode sepi.
+    """
     if d.empty:
         return []
     s = d.set_index("order_date")["line_total"].resample("MS").sum()
@@ -68,7 +119,10 @@ def sales_trend(d: pd.DataFrame) -> list[dict]:
 
 
 def orders_per_year(d: pd.DataFrame) -> list[dict]:
-    """Total pesanan unik per tahun. Tahun tanpa pesanan di tengah rentang tetap muncul (0)."""
+    """Agregasi jumlah pesanan unik (`nunique`) per tahun untuk evaluasi pertumbuhan jangka panjang (YoY).
+
+    Catatan DS: `reindex` memastikan tahun tanpa transaksi di tengah rentang historis tetap tampil `0`.
+    """
     if d.empty:
         return []
     s = d.groupby(d["order_date"].dt.year)["order_id"].nunique()
@@ -77,8 +131,15 @@ def orders_per_year(d: pd.DataFrame) -> list[dict]:
 
 
 def share_by(d: pd.DataFrame, col: str, metric: str = "quantity", top_n: int = 6) -> list[dict]:
-    """Porsi per kategori. metric: 'quantity' | 'line_total' | 'orders' (jumlah pesanan unik).
-    Sisanya di luar top_n digabung jadi 'Lainnya'."""
+    """Hitung distribusi proporsi per kategori untuk visualisasi Donut Chart.
+
+    Keputusan Data Scientist:
+    - Mendukung pemilihan metrik yang sesuai konteks pertanyaan bisnis:
+      * `quantity` (pcs) dipakai untuk 'Produk Terlaris' agar mencerminkan beban fisik produksi.
+      * `orders` (pesanan unik) dipakai untuk 'Jenis Teknik' agar mencerminkan frekuensi setup desain/mesin.
+    - Membatasi kategori maksimal `top_n=6` dan menggabungkan sisanya ke dalam 'Lainnya' (tail grouping)
+      agar Donut Chart tidak mengalami visual clutter (terlalu banyak irisan kecil yang sulit dibaca).
+    """
     if d.empty:
         return []
     if metric == "orders":
@@ -92,7 +153,12 @@ def share_by(d: pd.DataFrame, col: str, metric: str = "quantity", top_n: int = 6
 
 
 def treemap(d: pd.DataFrame, metric: str = "line_total") -> list[dict]:
-    """Hierarki produk -> material."""
+    """Agregasi hierarki 2 level (Produk -> Material) berdasarkan Revenue untuk visualisasi Treemap.
+
+    Keputusan Data Scientist:
+    - Digunakan untuk menjawab kombinasi produk dan bahan baku mana yang menjadi penyumbang omzet
+      terbesar (cash cow), sehingga UMKM tahu prioritas stok kain/bahan yang tidak boleh kosong.
+    """
     if d.empty:
         return []
     g = d.groupby(["produk", "material"])[metric].sum().reset_index()
@@ -100,16 +166,22 @@ def treemap(d: pd.DataFrame, metric: str = "line_total") -> list[dict]:
     return g.to_dict("records")
 
 
-# ---------- tab Ringkasan (Alternatif) ----------
+# ---------- Metrik Komparasi Periode & Operasional (Dashboard 2 / Executive View) ----------
 def pct_change(current: float, previous: float | None) -> float | None:
-    """Perubahan dalam persen. None kalau pembanding 0/tidak ada (tidak bisa dibagi)."""
+    """Hitung laju pertumbuhan relatif (%). Mengembalikan `None` bila nilai dasar 0/kosong
+    untuk mencegah error pembagian nol (ZeroDivisionError) atau angka persentase tak hingga."""
     if not previous:
         return None
     return (current - previous) / previous * 100
 
 
 def previous_period(start, end) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """Periode pembanding dengan panjang hari yang sama, tepat sebelum `start` (inklusif)."""
+    """Tentukan rentang tanggal pembanding tepat sebelum `start` dengan durasi hari yang identik.
+
+    Keputusan Data Scientist (Apple-to-Apple Comparison):
+    - Jika user memfilter 14 hari, maka pembandingnya wajib 14 hari tepat sebelumnya (bukan 1 bulan penuh),
+      agar indikator kenaikan/penurunan (%) pada kartu KPI adil dan tidak bias durasi waktu.
+    """
     start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
     n_days = (end - start).days + 1
     prev_end = start - pd.Timedelta(days=1)
@@ -117,7 +189,7 @@ def previous_period(start, end) -> tuple[pd.Timestamp, pd.Timestamp]:
 
 
 def kpi_comparison(df: pd.DataFrame, start, end, status=None, produk=None, teknik=None) -> dict:
-    """KPI periode terpilih vs periode sebelumnya (filter lain sama)."""
+    """Bandingkan KPI periode terpilih terhadap periode sebelumnya dengan filter kategori yang sama."""
     current = kpi(apply_filters(df, start, end, status, produk, teknik))
     prev_start, prev_end = previous_period(start, end)
     previous = kpi(apply_filters(df, prev_start, prev_end, status, produk, teknik))
@@ -131,12 +203,13 @@ def kpi_comparison(df: pd.DataFrame, start, end, status=None, produk=None, tekni
 
 
 def _orders(d: pd.DataFrame) -> pd.DataFrame:
-    """Satu baris per pesanan (status melekat di level pesanan)."""
+    """Deduplikasi ke level header pesanan (1 baris = 1 `order_id`).
+    Penting karena atribut `status` melekat pada invoice/pesanan, bukan per baris item baju."""
     return d.drop_duplicates("order_id")
 
 
 def status_summary(d: pd.DataFrame) -> list[dict]:
-    """Jumlah pesanan unik per status + persentase. Urut sesuai STATUS_LABELS."""
+    """Distribusi jumlah & persentase pesanan unik per status untuk memantau kesehatan pemenuhan order."""
     if d.empty:
         return []
     s = _orders(d)["status"].value_counts()
@@ -147,7 +220,8 @@ def status_summary(d: pd.DataFrame) -> list[dict]:
 
 
 def pipeline_kpi(d: pd.DataFrame) -> dict:
-    """Pesanan yang masih berjalan: sedang produksi & menunggu produksi (draft/confirmed)."""
+    """Hitung beban antrean operasional aktif (Work-in-Progress):
+    memisahkan pesanan yang sudah di mesin produksi vs tertahan di tahap awal (menunggu DP / siap kirim)."""
     counts = _orders(d)["status"].value_counts()
     n = {k: int(counts.get(k, 0)) for k in ACTIVE_STATUS}
     produksi = sum(n[k] for k in PRODUCTION_STATUS)
@@ -164,7 +238,8 @@ def pipeline_kpi(d: pd.DataFrame) -> dict:
 
 
 def recent_trend(d: pd.DataFrame, months: int = 6) -> dict:
-    """Revenue bulanan N bulan terakhir + total & pertumbuhan vs N bulan sebelumnya."""
+    """Ambil jendela tren N bulan terakhir (default 6 bulan) beserta persentase pertumbuhan
+    terhadap jendela N bulan sebelumnya untuk pemantauan momentum jangka menengah."""
     t = sales_trend(d)
     points = t[-months:]
     prev = t[-2 * months:-months] if len(t) >= 2 * months else []
@@ -175,8 +250,12 @@ def recent_trend(d: pd.DataFrame, months: int = 6) -> dict:
 
 
 def daily_activity(d: pd.DataFrame, days: int = 7, end=None) -> list[dict]:
-    """Jumlah pesanan & revenue per hari untuk `days` hari terakhir s/d `end`
-    (default: tanggal pesanan terakhir). Hari tanpa pesanan tetap muncul (0)."""
+    """Agregasi frekuensi pesanan & revenue harian selama `days` (7 hari) terakhir hingga batas `end`.
+
+    Keputusan Data Scientist:
+    - Melengkapi grafik tren bulanan dengan resolusi harian (7 hari terakhir) agar admin operasional
+      UMKM dapat mendeteksi lonjakan order harian terbaru maupun hari kosong tanpa transaksi.
+    """
     if end is None:
         if d.empty:
             return []
@@ -192,8 +271,11 @@ def daily_activity(d: pd.DataFrame, days: int = 7, end=None) -> list[dict]:
 
 
 def product_popularity(d: pd.DataFrame, metric: str = "orders") -> list[dict]:
-    """Kontribusi tiap produk (persen, total 100%). metric: 'orders' | 'quantity' | 'line_total'.
-    'orders' = jumlah pesanan yang memuat produk tsb; pesanan multi-produk dihitung di tiap produknya."""
+    """Hitung peringkat & persentase kontribusi tiap kategori produk (total = 100%).
+
+    Catatan DS: Saat `metric='orders'`, pesanan yang memuat >1 jenis produk dihitung muncul pada
+    masing-masing kategori produknya, lalu dinormalisasi terhadap total kemunculan agar proporsi bar 100%.
+    """
     if d.empty:
         return []
     if metric == "orders":
