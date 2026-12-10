@@ -1,4 +1,4 @@
-    # Virtual environment
+# Virtual environment
 .venv/
 venv/
 env/
@@ -7,6 +7,9 @@ env/
 .env
 .env.*
 !.env.example
+
+# Local data files
+data/
 
 # Python
 __pycache__/
