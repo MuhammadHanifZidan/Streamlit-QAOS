@@ -1,0 +1,1761 @@
+"""Layer Visualisasi & Automated Business Insight — Dashboard 1 (Analisis Strategis & Historis UMKM).
+
+Pembagian Peran di File Ini (Data Scientist vs Gen AI UI Redesign):
+    1. Kontribusi & Keputusan Data Scientist:
+       - Menentukan struktur informasi & jenis visualisasi yang menjawab pertanyaan bisnis strategis UMKM:
+         * 4 KPI Utama + Delta Periode Sebelumnya (mengukur skala bisnis & AOV).
+         * Spline Area Chart Tren Bulanan + Garis Rata-rata (mendeteksi musiman/seasonality & puncak omzet).
+         * Bar Chart Total Pesanan per Tahun (mengevaluasi pertumbuhan volume order tahunan / YoY).
+         * Donut Chart Produk Terlaris berdasarkan Quantity/Pcs (mengukur serapan beban produksi fisik).
+         * Treemap 2-Level Produk -> Material berdasarkan Revenue (menemukan kombinasi bahan baku 'cash cow').
+         * Donut Chart Jenis Teknik berdasarkan Jumlah Pesanan (melihat beban antrean mesin Sablon vs Bordir).
+       - Menyusun logika `compute_dashboard1_insights()`: sistem Rule-Based Data Storytelling yang
+         menghasilkan kesimpulan & rekomendasi stok/kapasitas mesin secara otomatis murni berdasarkan
+         angka aktual data (tanpa klaim spekulatif di luar data).
+    2. Redesign Template Streamlit (HTML / CSS / SVG dengan Bantuan Gen AI):
+       - Karena tampilan chart & kartu bawaan Streamlit terbatas dan kurang menyatu dengan desain Web OMS,
+         kode perakitan markup HTML, styling CSS, serta penggambaran vektor SVG di bawah ini dibuat
+         dengan bantuan Generative AI untuk me-redesign tampilan Streamlit berdasarkan output data
+         matang dari `core/calculations.py`.
+"""
+from __future__ import annotations
+
+import html
+import math
+import pandas as pd
+
+from dashboard.dashboard2_ui import (
+    BULAN_PENUH,
+    BULAN_SINGKAT,
+    fmt_angka,
+    fmt_pct,
+    fmt_product_pct,
+    fmt_rupiah_inline,
+    fmt_rupiah_kpi,
+)
+
+# Palet kategori yang selaras penuh dengan tema Dashboard 2
+CATEGORY_PALETTE = [
+    "#312E81",  # Deep Indigo (#1)
+    "#0EA5E9",  # Sky Blue (#2)
+    "#10B981",  # Emerald (#3)
+    "#818CF8",  # Periwinkle (#4)
+    "#14B8A6",  # Teal (#5)
+    "#F59E0B",  # Amber (#6)
+    "#64748B",  # Slate (Lainnya)
+]
+
+# Pasangan warna (header/base, sub-tile border, text) per keluarga produk pada Treemap
+TREEMAP_FAMILIES = [
+    ("#312E81", "#4338CA", "#EEF2FF"),
+    ("#0284C7", "#0EA5E9", "#E0F2FE"),
+    ("#059669", "#10B981", "#ECFDF5"),
+    ("#6366F1", "#818CF8", "#EEF2FF"),
+    ("#0D9488", "#14B8A6", "#F0FDFA"),
+    ("#D97706", "#F59E0B", "#FFFBEB"),
+]
+
+
+# ---------- Fungsi Helper Formatting & Geometri Visual (pendukung rendering chart SVG) ----------
+def _period_short_label(period: str, include_year: bool = False) -> str:
+    """Ubah kode periode 'YYYY-MM' menjadi label sumbu-X singkat (mis. 'Okt' atau \"Okt '26\")."""
+    y, m = period.split("-")
+    b = BULAN_SINGKAT[int(m) - 1]
+    return f"{b} '{y[2:]}" if include_year else b
+
+
+def _period_full_label(period: str) -> str:
+    y, m = period.split("-")
+    return f"{BULAN_PENUH[int(m) - 1]} {y}"
+
+
+def _period_range_text(periods: list[str]) -> str:
+    if not periods:
+        return "-"
+    if periods[0] == periods[-1]:
+        return _period_full_label(periods[0])
+    y1, m1 = periods[0].split("-")
+    y2, m2 = periods[-1].split("-")
+    if y1 == y2:
+        return f"{BULAN_PENUH[int(m1) - 1]} — {BULAN_PENUH[int(m2) - 1]} {y2}"
+    return f"{BULAN_PENUH[int(m1) - 1]} {y1} — {BULAN_PENUH[int(m2) - 1]} {y2}"
+
+
+def _nice_step_4(max_val: float) -> float:
+    """Hitung jarak interval sumbu-Y yang bulat (4 tingkat grid) agar skala grafik mudah dibaca."""
+    if max_val <= 0:
+        return 5.0
+    raw = (max_val * 1.08) / 4.0
+    mag = 10 ** math.floor(math.log10(raw))
+    norm = raw / mag
+    for cand in (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 10.0):
+        if cand >= norm - 1e-9:
+            return cand * mag
+    return 10.0 * mag
+
+
+def _fmt_y_juta(val: float) -> str:
+    if val == 0:
+        return "0"
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))} jt"
+    return f"{val:.1f}".replace(".", ",") + " jt"
+
+
+def _monotone_bezier_path(pts: list[tuple[float, float]]) -> str:
+    """Helper geometri SVG (dibuat dengan bantuan Gen AI): membentuk kurva garis halus (monotone cubic
+    spline) antar-titik data bulanan tanpa pernah melengkung menembus nilai negatif di bawah sumbu 0."""
+    n = len(pts)
+    if n == 0:
+        return ""
+    if n == 1:
+        return f"M {pts[0][0]:.2f},{pts[0][1]:.2f}"
+    if n == 2:
+        return f"M {pts[0][0]:.2f},{pts[0][1]:.2f} L {pts[1][0]:.2f},{pts[1][1]:.2f}"
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    deltas = [
+        (ys[k + 1] - ys[k]) / (xs[k + 1] - xs[k]) if xs[k + 1] != xs[k] else 0.0
+        for k in range(n - 1)
+    ]
+
+    ms = [0.0] * n
+    ms[0], ms[-1] = deltas[0], deltas[-1]
+    for k in range(1, n - 1):
+        ms[k] = 0.5 * (deltas[k - 1] + deltas[k]) if deltas[k - 1] * deltas[k] > 0 else 0.0
+
+    for k in range(n - 1):
+        d = deltas[k]
+        if d == 0:
+            ms[k] = 0.0
+            ms[k + 1] = 0.0
+        else:
+            alpha, beta = ms[k] / d, ms[k + 1] / d
+            h = math.hypot(alpha, beta)
+            if h > 3.0:
+                tau = 3.0 / h
+                ms[k] = tau * alpha * d
+                ms[k + 1] = tau * beta * d
+
+    cmds = [f"M {xs[0]:.2f},{ys[0]:.2f}"]
+    for k in range(n - 1):
+        dx = xs[k + 1] - xs[k]
+        cp1x, cp1y = xs[k] + dx / 3.0, ys[k] + ms[k] * dx / 3.0
+        cp2x, cp2y = xs[k + 1] - dx / 3.0, ys[k + 1] - ms[k + 1] * dx / 3.0
+        cmds.append(f"C {cp1x:.2f},{cp1y:.2f} {cp2x:.2f},{cp2y:.2f} {xs[k + 1]:.2f},{ys[k + 1]:.2f}")
+    return " ".join(cmds)
+
+
+def _binary_treemap(items: list[tuple[int, float]], x: float, y: float, w: float, h: float) -> list[tuple[int, float, float, float, float]]:
+    """Helper layout Treemap (dibuat dengan bantuan Gen AI): membagi kanvas persegi panjang secara
+    rekursif seimbang sesuai proporsi nilai revenue agar kotak Treemap tidak terlalu gepeng."""
+    if not items:
+        return []
+    if len(items) == 1 or w <= 0 or h <= 0:
+        return [(items[0][0], x, y, max(0.0, w), max(0.0, h))]
+
+    total = sum(v for _, v in items)
+    if total <= 0:
+        return [(items[0][0], x, y, max(0.0, w), max(0.0, h))]
+
+    # Cari titik potong mendekati 50% total bobot agar rasio kotak proporsional (tidak gepeng)
+    acc = 0.0
+    split_idx = 1
+    best_diff = float("inf")
+    for i in range(1, len(items)):
+        acc += items[i - 1][1]
+        diff = abs(acc - total * 0.5)
+        if diff < best_diff:
+            best_diff = diff
+            split_idx = i
+
+    left_items = items[:split_idx]
+    right_items = items[split_idx:]
+    left_sum = sum(v for _, v in left_items)
+    ratio = max(0.05, min(0.95, left_sum / total))
+
+    if w >= h:
+        w1 = w * ratio
+        return _binary_treemap(left_items, x, y, w1, h) + _binary_treemap(right_items, x + w1, y, w - w1, h)
+    h1 = h * ratio
+    return _binary_treemap(left_items, x, y, w, h1) + _binary_treemap(right_items, x, y + h1, w, h - h1)
+
+
+# ---------- Logika Data Storytelling & Rekomendasi Bisnis Otomatis (Karya Data Scientist) ----------
+def compute_dashboard1_insights(
+    trend: list[dict],
+    yearly: list[dict],
+    prod_qty: list[dict],
+    treemap_rows: list[dict],
+    teknik_orders: list[dict],
+    current_year: int | None = None,
+) -> dict[str, dict[str, str]]:
+    """Hasilkan narasi temuan & rekomendasi bisnis berbasis aturan statistik (Rule-Based Storytelling).
+
+    Keputusan Data Scientist:
+    - Pemilik/admin UMKM sering kali tidak punya waktu menginterpretasi grafik mentah. Fungsi ini
+      menerjemahkan angka agregasi menjadi insight yang langsung bisa ditindaklanjuti (actionable):
+      1. Tren Bulanan: Menyorot bulan puncak omzet, rata-rata bulanan, perubahan MoM (+/-5% sebagai
+         ambang tren naik/turun signifikan), serta jumlah bulan kosong tanpa transaksi.
+      2. Pesanan Tahunan: Membedakan tahun penuh vs tahun berjalan (`is_ongoing`) agar penurunan angka
+         di tahun yang belum selesai tidak salah disimpulkan sebagai penurunan performa YoY!
+      3. Produk (Qty): Menghitung konsentrasi beban produksi pada Top-1 & Top-2 produk (prinsip Pareto).
+      4. Treemap (Produk -> Bahan): Mengidentifikasi paket produk-bahan penyumbang revenue tertinggi
+         dan bahan baku lintas-produk terpenting agar UMKM memprioritaskan stok kain tersebut.
+      5. Teknik Pengerjaan: Memberi peringatan kapasitas mesin/operator (`tone='warn'`) bila satu metode
+         pengerjaan memonopoli >= 65% dari seluruh antrean pesanan.
+    """
+    if current_year is None:
+        current_year = int(pd.Timestamp.today().year)
+
+    # 1. Tren Penjualan Bulanan (seluruh periode)
+    t_vals = [float(x["value"]) for x in trend]
+    t_total = sum(t_vals)
+    if not trend or t_total <= 0:
+        trend_ins = {
+            "tone": "neutral",
+            "tag": "Info Tren",
+            "html": "Belum ada revenue tercatat pada rentang filter saat ini.",
+        }
+    elif len(trend) == 1:
+        m_lbl = html.escape(_period_full_label(trend[0]["period"]))
+        rp_lbl = html.escape(fmt_rupiah_inline(t_vals[0]))
+        trend_ins = {
+            "tone": "info",
+            "tag": "Satu Bulan",
+            "html": f"Revenue pada <b>{m_lbl}</b> tercatat <b>{rp_lbl}</b>. Perluas periode untuk membandingkan tren antarbulan.",
+        }
+    else:
+        avg_m = t_total / len(t_vals)
+        pk_i = max(range(len(t_vals)), key=lambda i: t_vals[i])
+        pk_lbl = html.escape(_period_full_label(trend[pk_i]["period"]))
+        pk_rp = html.escape(fmt_rupiah_inline(t_vals[pk_i]))
+        pk_share = t_vals[pk_i] / t_total * 100.0
+        avg_rp = html.escape(fmt_rupiah_inline(avg_m))
+        empty_m = sum(1 for v in t_vals if v <= 0)
+        last_v, prev_v = t_vals[-1], t_vals[-2]
+        last_lbl = html.escape(_period_short_label(trend[-1]["period"], include_year=True))
+
+        if prev_v > 0:
+            mom = (last_v - prev_v) / prev_v * 100.0
+            mom_s = fmt_pct(mom, with_plus=True)
+            tone = "ok" if mom >= 5 else ("warn" if mom <= -5 else "info")
+            tag = "Tren Naik" if mom >= 5 else ("Perlu Dorongan" if mom <= -5 else "Tren Stabil")
+            tail = f"Bulan terakhir (<b>{last_lbl}</b>) bergerak <b>{mom_s}</b> vs bulan sebelumnya."
+        else:
+            tone, tag = "info", "Sorotan Revenue"
+            tail = f"Rata-rata revenue bulanan berada di <b>{avg_rp}/bln</b>."
+
+        gap_note = f" Terdapat <b>{empty_m} bulan</b> tanpa transaksi." if empty_m > 0 else ""
+        trend_ins = {
+            "tone": tone,
+            "tag": tag,
+            "html": (
+                f"Omzet tertinggi di <b>{pk_lbl}</b> (<b>{pk_rp}</b> · {pk_share:.0f}% total; rata-rata {avg_rp}/bln). "
+                f"{tail}{gap_note}"
+            ),
+        }
+
+    # 2. Total Pesanan per Tahun
+    y_vals = [int(x["value"]) for x in yearly]
+    y_tot = sum(y_vals)
+    if not yearly or y_tot <= 0:
+        year_ins = {
+            "tone": "neutral",
+            "tag": "Info Tahunan",
+            "html": "Belum ada data pesanan tahunan pada filter ini.",
+        }
+    elif len(yearly) == 1:
+        yr = html.escape(str(yearly[0]["period"]))
+        ongoing = " (tahun berjalan belum penuh)" if yr == str(current_year) else ""
+        year_ins = {
+            "tone": "info",
+            "tag": "Volume Tahunan",
+            "html": f"Tercatat <b>{fmt_angka(y_vals[0])} pesanan</b> sepanjang tahun <b>{yr}</b>{ongoing}.",
+        }
+    else:
+        best_yi = max(range(len(y_vals)), key=lambda i: y_vals[i])
+        best_yr = html.escape(str(yearly[best_yi]["period"]))
+        best_yv = fmt_angka(y_vals[best_yi])
+        last_yr = str(yearly[-1]["period"])
+        is_ongoing = last_yr == str(current_year)
+        prev_yv, last_yv = y_vals[-2], y_vals[-1]
+
+        if is_ongoing:
+            tone = "info"
+            tag = "Tahun Berjalan"
+            note = (
+                f"Tahun <b>{html.escape(last_yr)}</b> mencatat <b>{fmt_angka(last_yv)} pesanan</b> "
+                f"(masih berjalan/belum penuh dibanding {html.escape(str(yearly[-2]['period']))}: {fmt_angka(prev_yv)} pesanan)."
+            )
+        elif prev_yv > 0:
+            yoy = (last_yv - prev_yv) / prev_yv * 100.0
+            yoy_s = fmt_pct(yoy, with_plus=True)
+            tone = "ok" if yoy >= 0 else "warn"
+            tag = "Pertumbuhan YoY" if yoy >= 0 else "Penurunan YoY"
+            note = f"Volume tahun <b>{html.escape(last_yr)}</b> berubah <b>{yoy_s}</b> dibanding tahun sebelumnya."
+        else:
+            tone, tag = "info", "Rekap Tahunan"
+            note = f"Tahun terakhir mencatat <b>{fmt_angka(last_yv)} pesanan</b>."
+
+        year_ins = {
+            "tone": tone,
+            "tag": tag,
+            "html": f"Rekor tertinggi di tahun <b>{best_yr}</b> (<b>{best_yv} pesanan</b>). {note}",
+        }
+
+    # 3. Produk Terlaris (berdasarkan Quantity / Pcs)
+    q_tot = sum(float(x["value"]) for x in prod_qty)
+    if not prod_qty or q_tot <= 0:
+        prod_ins = {
+            "tone": "neutral",
+            "tag": "Volume Pcs",
+            "html": "Belum ada kuantitas produk pada filter ini.",
+        }
+    else:
+        top_p = prod_qty[0]
+        top_lbl = html.escape(str(top_p["label"]))
+        top_pcs = fmt_angka(top_p["value"])
+        top_pct = float(top_p["value"]) / q_tot * 100.0
+        if len(prod_qty) >= 2 and prod_qty[1]["label"] != "Lainnya":
+            p2 = prod_qty[1]
+            top2_pct = (float(top_p["value"]) + float(p2["value"])) / q_tot * 100.0
+            prod_ins = {
+                "tone": "ok" if top_pct >= 45 else "info",
+                "tag": "Dominasi Produksi",
+                "html": (
+                    f"<b>{top_lbl}</b> menyerap <b>{top_pcs} pcs</b> (<b>{top_pct:.0f}%</b> volume). "
+                    f"2 produk teratas menyumbang <b>{top2_pct:.0f}%</b> beban produksi."
+                ),
+            }
+        else:
+            prod_ins = {
+                "tone": "info",
+                "tag": "Fokus Kuantitas",
+                "html": f"<b>{top_lbl}</b> mendominasi <b>{top_pct:.0f}%</b> produksi (<b>{top_pcs} pcs</b>).",
+            }
+
+    # 4. Treemap Revenue: Produk -> Material
+    tm_tot = sum(float(x["value"]) for x in treemap_rows)
+    if not treemap_rows or tm_tot <= 0:
+        tm_ins = {
+            "tone": "neutral",
+            "tag": "Produk → Bahan",
+            "html": "Belum ada kombinasi produk &amp; material yang menghasilkan revenue.",
+        }
+    else:
+        sorted_tm = sorted(treemap_rows, key=lambda r: float(r["value"]), reverse=True)
+        best_pair = sorted_tm[0]
+        bp_prod = html.escape(str(best_pair["produk"]))
+        bp_mat = html.escape(str(best_pair["material"]))
+        bp_rp = html.escape(fmt_rupiah_inline(float(best_pair["value"])))
+        bp_pct = float(best_pair["value"]) / tm_tot * 100.0
+
+        # Cari material paling bernilai lintas seluruh produk
+        mat_totals: dict[str, float] = {}
+        for r in treemap_rows:
+            m_name = str(r["material"])
+            mat_totals[m_name] = mat_totals.get(m_name, 0.0) + float(r["value"])
+        top_mat, top_mat_val = max(mat_totals.items(), key=lambda kv: kv[1])
+        top_mat_pct = top_mat_val / tm_tot * 100.0
+
+        tm_ins = {
+            "tone": "ok" if bp_pct >= 35 else "info",
+            "tag": "Kombinasi Emas",
+            "html": (
+                f"Paket <b>{bp_prod} · {bp_mat}</b> menghasilkan omzet terbesar (<b>{bp_rp}</b> / {bp_pct:.0f}%). "
+                f"Bahan <b>{html.escape(top_mat)}</b> menopang <b>{top_mat_pct:.0f}%</b> total revenue — jaga stok bahan ini."
+            ),
+        }
+
+    # 5. Jenis Teknik (Jumlah Pesanan)
+    tk_tot = sum(float(x["value"]) for x in teknik_orders)
+    if not teknik_orders or tk_tot <= 0:
+        tk_ins = {
+            "tone": "neutral",
+            "tag": "Beban Teknik",
+            "html": "Belum ada data metode pengerjaan pada filter ini.",
+        }
+    else:
+        t0 = teknik_orders[0]
+        t0_lbl = html.escape(str(t0["label"]))
+        t0_cnt = fmt_angka(t0["value"])
+        t0_pct = float(t0["value"]) / tk_tot * 100.0
+        if len(teknik_orders) >= 2:
+            t1 = teknik_orders[1]
+            t1_lbl = html.escape(str(t1["label"]))
+            t1_pct = float(t1["value"]) / tk_tot * 100.0
+            tk_ins = {
+                "tone": "warn" if t0_pct >= 65 else "info",
+                "tag": "Kapasitas Mesin" if t0_pct >= 65 else "Bauran Teknik",
+                "html": (
+                    f"<b>{t0_lbl}</b> paling diminati (<b>{t0_cnt} pesanan</b> · {t0_pct:.0f}%), "
+                    f"diikuti <b>{t1_lbl}</b> ({t1_pct:.0f}%). Sesuaikan jadwal antrean mesin/operator."
+                ),
+            }
+        else:
+            tk_ins = {
+                "tone": "info",
+                "tag": "Fokus Teknik",
+                "html": f"Seluruh pesanan (<b>{t0_cnt} pesanan</b>) dikerjakan dengan teknik <b>{t0_lbl}</b>.",
+            }
+
+    return {
+        "trend": trend_ins,
+        "yearly": year_ins,
+        "produk_qty": prod_ins,
+        "treemap": tm_ins,
+        "teknik": tk_ins,
+    }
+
+
+# ---------- Komponen Rendering HTML / CSS / SVG (Redesign UI Streamlit dibantu Gen AI) ----------
+def _render_insight_box(info: dict[str, str]) -> str:
+    """Bungkus hasil teks insight Data Science ke komponen kotak alert HTML bertema warna status."""
+    tone = info.get("tone", "info")
+    tag = html.escape(info.get("tag", "Wawasan"))
+    body_html = info.get("html", "")
+    ico = (
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4'
+        'M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>'
+        '</svg>'
+    )
+    return (
+        f'<div class="d1-insight d1-insight-{tone}">'
+        f'  <span class="d1-insight-badge">{ico}<span>{tag}</span></span>'
+        f'  <span class="d1-insight-text">{body_html}</span>'
+        f'</div>'
+    )
+
+
+def _kpi_delta_html(pct_val: float | None, desc: str, tooltip: str = "", accent_indigo: bool = False) -> str:
+    """Format indikator panah kenaikan/penurunan (%) pada bagian bawah kartu KPI HTML."""
+    esc_desc = html.escape(desc)
+    tip_attr = f' title="{html.escape(tooltip)}"' if tooltip else ""
+    if accent_indigo and pct_val is None:
+        return (
+            f'<div class="d1-kpi-foot"{tip_attr}>'
+            f'<span class="d1-delta d1-delta-indigo">●</span>'
+            f'<span class="d1-kpi-desc">{esc_desc}</span>'
+            f'</div>'
+        )
+    if pct_val is None:
+        return (
+            f'<div class="d1-kpi-foot"{tip_attr}>'
+            f'<span class="d1-delta d1-delta-neutral">—</span>'
+            f'<span class="d1-kpi-desc">{esc_desc}</span>'
+            f'</div>'
+        )
+    is_up = pct_val >= 0
+    cls = "d1-delta-up" if is_up else "d1-delta-down"
+    arrow = "↗" if is_up else "↘"
+    p_txt = fmt_pct(abs(pct_val), with_plus=False)
+    return (
+        f'<div class="d1-kpi-foot"{tip_attr}>'
+        f'<span class="d1-delta {cls}">{arrow} {p_txt}</span>'
+        f'<span class="d1-kpi-desc">{esc_desc}</span>'
+        f'</div>'
+    )
+
+
+def _build_full_trend_svg(points: list[dict]) -> str:
+    """Visualisasi 1 — Spline Area Chart Tren Revenue Bulanan (rendering SVG kustom dibantu Gen AI).
+
+    Alasan Pemilihan Chart (Data Scientist):
+    - Line/Area Chart adalah standar terbaik untuk data deret waktu kontinu (bulanan) guna melihat arah
+      pertumbuhan dan pola musiman. Ditambahkan garis putus-putus Rata-rata Bulanan sebagai baseline
+      serta badge penanda bulan Puncak agar anomali positif langsung terlihat jelas.
+    """
+    vw, vh = 640, 255
+    pad_l, pad_r, pad_t, pad_b = 48, 24, 38, 34
+    plot_l, plot_r = pad_l, vw - pad_r
+    plot_t, plot_b = pad_t, vh - pad_b
+    plot_w, plot_h = plot_r - plot_l, plot_b - plot_t
+
+    if not points:
+        return (
+            f'<svg viewBox="0 0 {vw} {vh}" class="d1-svg" role="img">'
+            f'<text x="{vw/2}" y="{vh/2}" text-anchor="middle" fill="#94A3B8" font-size="13">'
+            'Belum ada data tren penjualan</text></svg>'
+        )
+
+    raw_vals = [float(p["value"]) for p in points]
+    jutas = [v / 1e6 for v in raw_vals]
+    max_juta = max(jutas)
+    step = _nice_step_4(max_juta)
+    y_max = step * 4.0
+
+    def y_of(v: float) -> float:
+        return plot_b - (max(0.0, v) / y_max) * plot_h
+
+    n = len(points)
+    xs = [plot_l + plot_w * 0.5] if n == 1 else [plot_l + (i / (n - 1)) * plot_w for i in range(n)]
+    ys = [y_of(v) for v in jutas]
+    coords = list(zip(xs, ys))
+
+    # Garis grid horizontal
+    grid_parts = []
+    for idx in range(5):
+        tv = step * idx
+        gy = y_of(tv)
+        grid_parts.append(
+            f'<line x1="8" y1="{gy:.2f}" x2="{plot_r:.2f}" y2="{gy:.2f}" stroke="#EFF3F9" stroke-width="1" />'
+            f'<text x="8" y="{gy - 5:.2f}" fill="#A3B1C6" font-size="10.5" font-weight="500">'
+            f'{html.escape(_fmt_y_juta(tv))}</text>'
+        )
+    grid_parts.append(
+        f'<line x1="8" y1="{plot_b + 8:.2f}" x2="{plot_r:.2f}" y2="{plot_b + 8:.2f}" stroke="#EEF2F7" stroke-width="1" />'
+    )
+
+    # Garis rata-rata bulanan
+    avg_svg = ""
+    if n >= 2 and sum(raw_vals) > 0:
+        avg_val = sum(raw_vals) / n
+        avg_y = y_of(avg_val / 1e6)
+        avg_lbl = html.escape(f"Rata-rata: {fmt_rupiah_inline(avg_val)}")
+        tw = len(avg_lbl) * 5.8 + 14
+        ty = max(plot_t - 6, avg_y - 19)
+        avg_svg = (
+            f'<line x1="{plot_l:.2f}" y1="{avg_y:.2f}" x2="{plot_r:.2f}" y2="{avg_y:.2f}" '
+            f'stroke="#6366F1" stroke-width="1.3" stroke-dasharray="5 4" stroke-opacity="0.55" />'
+            f'<rect x="{plot_l + 6:.2f}" y="{ty:.2f}" width="{tw:.2f}" height="16" rx="4" '
+            f'fill="#EEF2FF" stroke="#C7D2FE" stroke-width="0.8" opacity="0.95" />'
+            f'<text x="{plot_l + 6 + tw / 2:.2f}" y="{ty + 11.2:.2f}" text-anchor="middle" '
+            f'fill="#3730A3" font-size="9.8" font-weight="700">{avg_lbl}</text>'
+        )
+
+    if n >= 2:
+        line_d = _monotone_bezier_path(coords)
+        area_d = f"{line_d} L {xs[-1]:.2f},{plot_b:.2f} L {xs[0]:.2f},{plot_b:.2f} Z"
+        sw_line = "2.5" if n > 30 else "3.0"
+        curve_svg = (
+            f'<path d="{area_d}" fill="url(#d1AreaGrad)" />'
+            f'<path d="{line_d}" fill="none" stroke="url(#d1LineGrad)" '
+            f'stroke-width="{sw_line}" stroke-linecap="round" stroke-linejoin="round" />'
+        )
+    else:
+        cx, cy = coords[0]
+        curve_svg = (
+            f'<line x1="{plot_l:.2f}" y1="{cy:.2f}" x2="{plot_r:.2f}" y2="{cy:.2f}" '
+            f'stroke="#38BDF8" stroke-width="2" stroke-dasharray="5 5" opacity="0.55" />'
+        )
+
+    peak_idx = max(range(n), key=lambda i: raw_vals[i]) if max_juta > 0 else -1
+    multi_year = len({p["period"].split("-")[0] for p in points}) > 1
+    # Penjarangan label sumbu X bila rentang > 12 bulan agar tidak bertumpuk
+    label_step = max(1, math.ceil(n / 9))
+    dense_mode = n > 20
+
+    x_labels = []
+    markers = []
+    hit_w = (plot_w / max(n - 1, 1)) if n > 1 else 44.0
+
+    for i, p in enumerate(points):
+        cx, cy = coords[i]
+        is_last = i == n - 1
+        is_peak = (i == peak_idx) and (n >= 2)
+        show_lbl = (i == 0) or is_last or (i % label_step == 0 and (n - 1 - i) >= max(1, label_step // 2))
+        if show_lbl:
+            x_txt = html.escape(_period_short_label(p["period"], include_year=multi_year))
+            l_fill = "#312E81" if is_last else ("#0F172A" if is_peak else "#94A3B8")
+            l_w = "700" if (is_last or is_peak) else "500"
+            x_labels.append(
+                f'<text x="{cx:.2f}" y="{vh - 8:.2f}" text-anchor="middle" '
+                f'fill="{l_fill}" font-size="10.8" font-weight="{l_w}">{x_txt}</text>'
+            )
+
+        p_lbl = html.escape(_period_short_label(p["period"], include_year=True))
+        mom_sfx = ""
+        if i > 0 and raw_vals[i - 1] > 0 and not is_last:
+            mom = (raw_vals[i] - raw_vals[i - 1]) / raw_vals[i - 1] * 100.0
+            mom_sfx = f" ({fmt_pct(mom, with_plus=True)})"
+
+        star = "★ " if (is_peak and is_last) else ""
+        val_txt = html.escape(fmt_rupiah_inline(raw_vals[i]) + mom_sfx)
+        pill_w = max(116, (len(star) + len(p_lbl) + 2 + len(val_txt)) * 6.4 + 20)
+        pill_h = 27
+        pill_x = min(max(cx - pill_w / 2, 10), vw - pill_w - 10)
+        pill_y = cy - pill_h - 13
+        if pill_y < 3:
+            pill_y = min(cy + 14, plot_b - pill_h - 4)
+
+        peak_tag = ""
+        if is_peak and not is_last:
+            pk_txt = f"★ Puncak ({p_lbl}): {html.escape(fmt_rupiah_inline(raw_vals[i]))}"
+            pw = len(pk_txt) * 5.7 + 16
+            px_pos = min(max(cx - pw / 2, 10), vw - pw - 10)
+            py_pos = max(3, cy - 32)
+            peak_tag = (
+                f'<g class="d1-peak-static">'
+                f'<rect x="{px_pos:.2f}" y="{py_pos:.2f}" width="{pw:.2f}" height="20" rx="6" '
+                f'fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1" />'
+                f'<text x="{px_pos + pw / 2:.2f}" y="{py_pos + 13.5:.2f}" text-anchor="middle" '
+                f'fill="#047857" font-size="9.8" font-weight="700">{pk_txt}</text>'
+                f'</g>'
+            )
+
+        stroke_col = "#312E81" if is_last else ("#059669" if is_peak else "#2563EB")
+        show_dot = (not dense_mode) or is_last or is_peak or i == 0
+        dot_cls = "d1-pt-dot" if show_dot else "d1-pt-dot d1-pt-dot-hoveronly"
+        r_dot = "6.0" if is_last else ("5.4" if is_peak else "4.2")
+        sw_dot = "3.0" if (is_last or is_peak) else "2.4"
+        callout_cls = "d1-pt-callout d1-pt-callout-default" if is_last else "d1-pt-callout"
+        halo = (
+            f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="11" fill="#312E81" fill-opacity="0.09" />'
+            if is_last
+            else (f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="10" fill="#10B981" fill-opacity="0.14" />' if is_peak else "")
+        )
+
+        markers.append(
+            f'<g class="d1-pt-group">'
+            f'{halo}{peak_tag}'
+            f'<line class="d1-hover-guide" x1="{cx:.2f}" y1="{plot_t:.2f}" x2="{cx:.2f}" y2="{plot_b:.2f}" '
+            f'stroke="#94A3B8" stroke-width="1" stroke-dasharray="3 3" opacity="0" />'
+            f'<circle class="{dot_cls}" cx="{cx:.2f}" cy="{cy:.2f}" r="{r_dot}" '
+            f'fill="#FFFFFF" stroke="{stroke_col}" stroke-width="{sw_dot}" />'
+            f'<g class="{callout_cls}" filter="url(#d1Shadow)">'
+            f'<rect x="{pill_x:.2f}" y="{pill_y:.2f}" width="{pill_w:.2f}" height="{pill_h}" rx="8" fill="#1E293B" />'
+            f'<text x="{pill_x + pill_w / 2:.2f}" y="{pill_y + 17.5:.2f}" text-anchor="middle" font-size="11.2">'
+            f'<tspan fill="#38BDF8" font-weight="600">{star}{p_lbl}:</tspan> '
+            f'<tspan fill="#FFFFFF" font-weight="700">{val_txt}</tspan>'
+            f'</text>'
+            f'</g>'
+            f'<rect x="{cx - hit_w / 2:.2f}" y="{plot_t:.2f}" width="{max(12.0, hit_w):.2f}" '
+            f'height="{plot_h:.2f}" fill="transparent" />'
+            f'</g>'
+        )
+
+    return f"""
+    <svg viewBox="0 0 {vw} {vh}" class="d1-svg d1-interactive-svg" role="img" aria-label="Tren Penjualan Bulanan">
+      <defs>
+        <linearGradient id="d1LineGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#38BDF8" />
+          <stop offset="52%" stop-color="#2563EB" />
+          <stop offset="100%" stop-color="#312E81" />
+        </linearGradient>
+        <linearGradient id="d1AreaGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24" />
+          <stop offset="78%" stop-color="#38BDF8" stop-opacity="0.05" />
+          <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0" />
+        </linearGradient>
+        <filter id="d1Shadow" x="-15%" y="-20%" width="130%" height="150%">
+          <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.20" />
+        </filter>
+      </defs>
+      {''.join(grid_parts)}
+      {avg_svg}
+      {curve_svg}
+      {''.join(x_labels)}
+      {''.join(markers)}
+    </svg>
+    """
+
+
+def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
+    """Visualisasi 2 — Vertical Bar Chart Total Pesanan per Tahun (rendering SVG kustom dibantu Gen AI).
+
+    Alasan Pemilihan Chart (Data Scientist):
+    - Bar Chart vertikal dipilih untuk membandingkan besaran diskrit antar-tahun. Tahun yang sedang
+      berjalan diberi warna berbeda & tanda bintang (`*`) agar adil saat dibandingkan dengan tahun penuh.
+    """
+    vw, vh = 420, 255
+    pad_l, pad_r, pad_t, pad_b = 40, 18, 36, 34
+    plot_l, plot_r = pad_l, vw - pad_r
+    plot_t, plot_b = pad_t, vh - pad_b
+    plot_w, plot_h = plot_r - plot_l, plot_b - plot_t
+
+    if not yearly:
+        return (
+            f'<svg viewBox="0 0 {vw} {vh}" class="d1-svg" role="img">'
+            f'<text x="{vw/2}" y="{vh/2}" text-anchor="middle" fill="#94A3B8" font-size="13">'
+            'Belum ada data tahunan</text></svg>'
+        )
+
+    vals = [int(x["value"]) for x in yearly]
+    max_v = max(vals) if vals else 0
+    step = max(1, int(_nice_step_4(max_v))) if max_v > 0 else 1
+    y_max = step * 4.0
+
+    def y_of(v: float) -> float:
+        return plot_b - (max(0.0, v) / y_max) * plot_h
+
+    grid_parts = []
+    for idx in range(5):
+        tv = int(step * idx)
+        gy = y_of(tv)
+        grid_parts.append(
+            f'<line x1="6" y1="{gy:.2f}" x2="{plot_r:.2f}" y2="{gy:.2f}" stroke="#EFF3F9" stroke-width="1" />'
+            f'<text x="6" y="{gy - 5:.2f}" fill="#A3B1C6" font-size="10.2" font-weight="500">'
+            f'{html.escape(fmt_angka(tv))}</text>'
+        )
+
+    avg_svg = ""
+    if len(vals) >= 2 and sum(vals) > 0:
+        avg_v = sum(vals) / len(vals)
+        ay = y_of(avg_v)
+        atxt = f"Rata-rata: {fmt_angka(avg_v)}/thn"
+        tw = len(atxt) * 5.6 + 12
+        ty = max(plot_t - 6, ay - 18)
+        avg_svg = (
+            f'<line x1="{plot_l:.2f}" y1="{ay:.2f}" x2="{plot_r:.2f}" y2="{ay:.2f}" '
+            f'stroke="#6366F1" stroke-width="1.2" stroke-dasharray="5 4" stroke-opacity="0.55" />'
+            f'<rect x="{plot_l + 4:.2f}" y="{ty:.2f}" width="{tw:.2f}" height="16" rx="4" '
+            f'fill="#EEF2FF" stroke="#C7D2FE" stroke-width="0.8" />'
+            f'<text x="{plot_l + 4 + tw / 2:.2f}" y="{ty + 11.2:.2f}" text-anchor="middle" '
+            f'fill="#3730A3" font-size="9.5" font-weight="700">{html.escape(atxt)}</text>'
+        )
+
+    n = len(yearly)
+    slot_w = plot_w / max(n, 1)
+    bar_w = min(46.0, slot_w * 0.56)
+    peak_i = max(range(n), key=lambda i: vals[i]) if max_v > 0 else -1
+
+    bars = []
+    for i, item in enumerate(yearly):
+        yr_str = str(item["period"])
+        cnt = vals[i]
+        is_peak = i == peak_i
+        is_ongoing = yr_str == str(current_year)
+        cx = plot_l + slot_w * (i + 0.5)
+        bx = cx - bar_w / 2
+        by = y_of(cnt)
+        bh = max(3.0 if cnt == 0 else 6.0, plot_b - by)
+        by_adj = plot_b - bh
+
+        if cnt == 0:
+            fill = "#E2E8F0"
+        elif is_peak:
+            fill = "url(#d1YrPeakGrad)"
+        elif is_ongoing:
+            fill = "url(#d1YrOngoingGrad)"
+        else:
+            fill = "url(#d1YrGrad)"
+
+        x_disp = f"{yr_str}*" if is_ongoing else yr_str
+        l_fill = "#312E81" if is_peak else ("#0284C7" if is_ongoing else "#64748B")
+        l_w = "700" if (is_peak or is_ongoing) else "600"
+
+        yoy_sfx = ""
+        if i > 0 and vals[i - 1] > 0:
+            yoy = (cnt - vals[i - 1]) / vals[i - 1] * 100.0
+            yoy_sfx = f" ({fmt_pct(yoy, with_plus=True)} YoY)"
+
+        star = "★ " if is_peak else ""
+        pill_val = f"{fmt_angka(cnt)} pesanan{yoy_sfx}"
+        pill_w = max(124, (len(star) + len(yr_str) + 2 + len(pill_val)) * 6.1 + 18)
+        pill_h = 27
+        pill_x = min(max(cx - pill_w / 2, 6), vw - pill_w - 6)
+        pill_y = max(3, by_adj - pill_h - 8)
+        callout_cls = "d1-pt-callout d1-pt-callout-default" if is_peak else "d1-pt-callout"
+
+        top_num = (
+            f'<text x="{cx:.2f}" y="{max(14.0, by_adj - 5):.2f}" text-anchor="middle" '
+            f'fill="#475569" font-size="10.2" font-weight="700">{html.escape(fmt_angka(cnt))}</text>'
+            if (cnt > 0 and not is_peak) else ""
+        )
+
+        bars.append(
+            f'<g class="d1-pt-group">'
+            f'<rect x="{bx:.2f}" y="{by_adj:.2f}" width="{bar_w:.2f}" height="{bh:.2f}" '
+            f'rx="7" fill="{fill}" class="d1-yr-bar" />'
+            f'{top_num}'
+            f'<text x="{cx:.2f}" y="{vh - 8:.2f}" text-anchor="middle" '
+            f'fill="{l_fill}" font-size="11" font-weight="{l_w}">{html.escape(x_disp)}</text>'
+            f'<g class="{callout_cls}" filter="url(#d1YrShadow)">'
+            f'<rect x="{pill_x:.2f}" y="{pill_y:.2f}" width="{pill_w:.2f}" height="{pill_h}" rx="8" fill="#1E293B" />'
+            f'<text x="{pill_x + pill_w / 2:.2f}" y="{pill_y + 17.5:.2f}" text-anchor="middle" font-size="10.8">'
+            f'<tspan fill="#38BDF8" font-weight="600">{star}{html.escape(yr_str)}:</tspan> '
+            f'<tspan fill="#FFFFFF" font-weight="700">{html.escape(pill_val)}</tspan>'
+            f'</text>'
+            f'</g>'
+            f'<rect x="{cx - slot_w / 2:.2f}" y="{plot_t:.2f}" width="{slot_w:.2f}" '
+            f'height="{plot_h:.2f}" fill="transparent" />'
+            f'</g>'
+        )
+
+    return f"""
+    <svg viewBox="0 0 {vw} {vh}" class="d1-svg d1-interactive-svg" role="img" aria-label="Total Pesanan per Tahun">
+      <defs>
+        <linearGradient id="d1YrGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#38BDF8" />
+          <stop offset="100%" stop-color="#2563EB" />
+        </linearGradient>
+        <linearGradient id="d1YrPeakGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#4F46E5" />
+          <stop offset="100%" stop-color="#312E81" />
+        </linearGradient>
+        <linearGradient id="d1YrOngoingGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#7DD3FC" />
+          <stop offset="100%" stop-color="#0284C7" />
+        </linearGradient>
+        <filter id="d1YrShadow" x="-15%" y="-20%" width="130%" height="150%">
+          <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.20" />
+        </filter>
+      </defs>
+      {''.join(grid_parts)}
+      {avg_svg}
+      {''.join(bars)}
+    </svg>
+    """
+
+
+def _build_share_donut_html(rows: list[dict], unit_label: str, center_sub: str) -> str:
+    """Visualisasi 3 & 5 — Donut Chart + Tabel Proporsi Rapat (rendering SVG/HTML dibantu Gen AI).
+
+    Alasan Pemilihan Chart (Data Scientist):
+    - Digunakan untuk menampilkan komposisi part-to-whole (Produk berdasarkan Pcs & Teknik berdasarkan
+      Pesanan). Dipilih Donut Chart (bukan Pie biasa) agar bagian tengahnya dapat menampilkan angka
+      Total Agregat, dilengkapi daftar nilai & persentase eksplisit di bawahnya karena mata manusia
+      kurang presisi jika hanya membandingkan sudut lingkaran tanpa label angka.
+    """
+    total = sum(float(r["value"]) for r in rows)
+    if not rows or total <= 0:
+        return '<div class="d1-empty">Belum ada data pada filter ini.</div>'
+
+    r_rad = 66.0
+    circ = 2.0 * math.pi * r_rad
+    circles = [f'<circle cx="100" cy="100" r="{r_rad}" fill="none" stroke="#F1F5F9" stroke-width="24" />']
+
+    accum = 0.0
+    legend_rows = []
+    for idx, item in enumerate(rows):
+        val = float(item["value"])
+        if val <= 0:
+            continue
+        lbl = str(item["label"])
+        color = "#94A3B8" if lbl == "Lainnya" else CATEGORY_PALETTE[idx % (len(CATEGORY_PALETTE) - 1)]
+        pct = val / total * 100.0
+        seg_len = (val / total) * circ
+        tip = html.escape(f"{lbl}: {fmt_angka(val)} {unit_label} ({pct:.1f}%)".replace(".", ","))
+        circles.append(
+            f'<circle class="d1-donut-seg" cx="100" cy="100" r="{r_rad}" fill="none" '
+            f'stroke="{color}" stroke-width="24" '
+            f'stroke-dasharray="{seg_len:.3f} {max(0.0, circ - seg_len):.3f}" '
+            f'stroke-dashoffset="{-accum:.3f}" transform="rotate(-90 100 100)">'
+            f'<title>{tip}</title>'
+            f'</circle>'
+        )
+        accum += seg_len
+
+        dom_cls = " d1-share-row-top" if idx == 0 else ""
+        top_tag = '<span class="d1-mini-rank">#1</span>' if idx == 0 else ""
+        legend_rows.append(
+            f'<div class="d1-share-row{dom_cls}" title="{tip}">'
+            f'  <span class="d1-share-left">'
+            f'    <span class="d1-dot" style="background:{color};"></span>'
+            f'    <span class="d1-share-name">{html.escape(lbl)}</span>'
+            f'    {top_tag}'
+            f'  </span>'
+            f'  <span class="d1-share-right">'
+            f'    <span class="d1-share-val">{html.escape(fmt_angka(val))}</span>'
+            f'    <span class="d1-share-pct">{html.escape(fmt_product_pct(pct))}</span>'
+            f'  </span>'
+            f'</div>'
+        )
+
+    top_pct = float(rows[0]["value"]) / total * 100.0
+    top_short = str(rows[0]["label"])
+    if len(top_short) > 11:
+        top_short = top_short[:10] + "…"
+
+    return f"""
+    <div class="d1-donut-cluster">
+      <div class="d1-donut-wrap">
+        <svg viewBox="0 0 200 200" class="d1-donut-svg" role="img">
+          {''.join(circles)}
+        </svg>
+        <div class="d1-donut-center">
+          <div class="d1-donut-num">{html.escape(fmt_angka(total))}</div>
+          <div class="d1-donut-lbl">{html.escape(center_sub)}</div>
+          <div class="d1-donut-top-pill">#1: {top_pct:.0f}%</div>
+        </div>
+      </div>
+      <div class="d1-share-list">
+        {''.join(legend_rows)}
+      </div>
+    </div>
+    """
+
+
+def _build_treemap_html(tm_rows: list[dict]) -> str:
+    """Visualisasi 4 — Treemap Hierarki Produk -> Material (rendering HTML/CSS dibantu Gen AI).
+
+    Alasan Pemilihan Chart (Data Scientist):
+    - Data memiliki struktur hierarki 2 tingkat (Jenis Produk dan Jenis Bahan/Material) dengan banyak
+      kombinasi. Jika memakai Stacked Bar atau Pie Chart akan sangat penuh dan sulit dibaca. Treemap
+      merepresentasikan kontribusi revenue lewat luas area kotak sekaligus mengelompokkan keluarga
+      produk menggunakan palet warna yang serumpun.
+    """
+    total = sum(float(r["value"]) for r in tm_rows)
+    if not tm_rows or total <= 0:
+        return '<div class="d1-empty">Belum ada data revenue produk &amp; material.</div>'
+
+    # Kelompokkan per produk, urutkan descending berdasarkan total revenue produk
+    prod_groups: dict[str, list[dict]] = {}
+    for r in tm_rows:
+        if float(r["value"]) <= 0:
+            continue
+        prod_groups.setdefault(str(r["produk"]), []).append(r)
+
+    ordered_prods = sorted(
+        prod_groups.items(),
+        key=lambda kv: sum(float(x["value"]) for x in kv[1]),
+        reverse=True,
+    )
+
+    prod_weights = [(idx, sum(float(x["value"]) for x in mats)) for idx, (_, mats) in enumerate(ordered_prods)]
+    outer_rects = _binary_treemap(prod_weights, 0.0, 0.0, 100.0, 100.0)
+
+    tiles_html = []
+    for p_idx, px_l, py_t, pw, ph in outer_rects:
+        p_name, mats = ordered_prods[p_idx]
+        mats_sorted = sorted(mats, key=lambda x: float(x["value"]), reverse=True)
+        base_col, light_col, _ = TREEMAP_FAMILIES[p_idx % len(TREEMAP_FAMILIES)]
+
+        sub_weights = [(m_i, float(m["value"])) for m_i, m in enumerate(mats_sorted)]
+        inner_rects = _binary_treemap(sub_weights, px_l, py_t, pw, ph)
+
+        for m_i, rx, ry, rw, rh in inner_rects:
+            m_row = mats_sorted[m_i]
+            m_name = str(m_row["material"])
+            val = float(m_row["value"])
+            pct = val / total * 100.0
+            area_pct = rw * rh
+            # Variasi kecerahan halus antar material di dalam keluarga produk yang sama
+            bg = base_col if m_i == 0 else light_col
+            opacity = max(0.76, 1.0 - m_i * 0.07)
+
+            rp_str = fmt_rupiah_kpi(val)
+            pct_str = fmt_product_pct(pct)
+            tip = html.escape(f"{p_name} → {m_name}: {fmt_rupiah_inline(val)} ({pct:.1f}%)".replace(".", ","))
+
+            # Tampilkan teks bertingkat hanya bila ukuran blok mencukupi agar tetap bersih
+            if rw >= 18 and rh >= 22:
+                inner_txt = (
+                    f'<div class="d1-tm-prod">{html.escape(p_name)}</div>'
+                    f'<div class="d1-tm-mat">{html.escape(m_name)}</div>'
+                    f'<div class="d1-tm-val">{html.escape(rp_str)} · {html.escape(pct_str)}</div>'
+                )
+            elif rw >= 13 and rh >= 14:
+                inner_txt = (
+                    f'<div class="d1-tm-prod">{html.escape(p_name)}</div>'
+                    f'<div class="d1-tm-val">{html.escape(pct_str)}</div>'
+                )
+            elif area_pct >= 65:
+                inner_txt = f'<div class="d1-tm-val">{html.escape(pct_str)}</div>'
+            else:
+                inner_txt = ""
+
+            tiles_html.append(
+                f'<div class="d1-tm-tile" title="{tip}" '
+                f'style="left:{rx:.2f}%;top:{ry:.2f}%;width:{rw:.2f}%;height:{rh:.2f}%;">'
+                f'  <div class="d1-tm-inner" style="background:{bg};opacity:{opacity:.2f};">'
+                f'    {inner_txt}'
+                f'  </div>'
+                f'</div>'
+            )
+
+    # Legend ringkas keluarga warna produk di bawah treemap
+    fam_pills = []
+    for p_idx, (p_name, mats) in enumerate(ordered_prods[:6]):
+        p_sum = sum(float(x["value"]) for x in mats)
+        p_pct = p_sum / total * 100.0
+        col = TREEMAP_FAMILIES[p_idx % len(TREEMAP_FAMILIES)][0]
+        fam_pills.append(
+            f'<span class="d1-tm-leg-pill">'
+            f'  <span class="d1-dot" style="background:{col};"></span>'
+            f'  <span>{html.escape(p_name)} <b>{p_pct:.0f}%</b></span>'
+            f'</span>'
+        )
+
+    return f"""
+    <div class="d1-tm-wrap">
+      <div class="d1-tm-canvas">
+        {''.join(tiles_html)}
+      </div>
+      <div class="d1-tm-legend">
+        {''.join(fam_pills)}
+      </div>
+    </div>
+    """
+
+
+def build_dashboard1_html(
+    cmp: dict,
+    trend: list[dict],
+    yearly: list[dict],
+    prod_qty: list[dict],
+    treemap_rows: list[dict],
+    teknik_orders: list[dict],
+    current_year: int | None = None,
+) -> str:
+    """Rakit keseluruhan tata letak kartu KPI, 5 visualisasi, insight bisnis, serta stylesheet CSS
+    Dashboard 1 (template HTML/CSS ini dirancang ulang dengan bantuan Gen AI agar tampil modern
+    dan konsisten saat diintegrasikan ke dalam Web OMS utama)."""
+    if current_year is None:
+        current_year = int(pd.Timestamp.today().year)
+
+    cur = cmp["current"]
+    chg = cmp["change_pct"]
+    prev_tip = f"Pembanding: {cmp['previous_start']:%d/%m/%Y} – {cmp['previous_end']:%d/%m/%Y}"
+    insights = compute_dashboard1_insights(
+        trend=trend,
+        yearly=yearly,
+        prod_qty=prod_qty,
+        treemap_rows=treemap_rows,
+        teknik_orders=teknik_orders,
+        current_year=current_year,
+    )
+
+    # Ikon SVG untuk 4 kartu KPI Dashboard 1
+    ico_orders = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M6 7h12l1 13H5L6 7z"/><path d="M9 7V5a3 3 0 0 1 6 0v2"/>'
+        '</svg>'
+    )
+    ico_rev = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0EA5E9" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="2" y="6" width="20" height="12" rx="2.5"/><circle cx="12" cy="12" r="2.5"/>'
+        '<path d="M6 12h.01M18 12h.01"/>'
+        '</svg>'
+    )
+    ico_qty = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10B981" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>'
+        '</svg>'
+    )
+    ico_avg = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9333EA" '
+        'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+        '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>'
+        '</svg>'
+    )
+
+    n_ord = int(cur["total_pesanan"])
+    n_qty = int(cur["total_quantity"])
+    tot_rev = float(cur["total_revenue"])
+    pcs_per_order = f"~{fmt_angka(n_qty / n_ord)} pcs/pesanan" if n_ord > 0 else "volume produksi"
+    rp_per_pcs = f"~{fmt_rupiah_kpi(tot_rev / n_qty)}/pcs" if n_qty > 0 else "nilai / pesanan"
+
+    # ---- Panel Baris 1 Kiri: Tren Penjualan ----
+    periods = [p["period"] for p in trend]
+    trend_sub = f"Nilai penjualan bulanan ({_period_range_text(periods)})"
+    active_months = sum(1 for p in trend if float(p["value"]) > 0)
+    avg_month_rev = (tot_rev / len(trend)) if trend else 0.0
+    trend_svg = _build_full_trend_svg(trend)
+    trend_ins_html = _render_insight_box(insights["trend"])
+
+    # ---- Panel Baris 1 Kanan: Total Pesanan per Tahun ----
+    if yearly:
+        y_first, y_last = yearly[0]["period"], yearly[-1]["period"]
+        yr_sub = f"Rekap pesanan unik tahunan ({y_first} — {y_last})" if y_first != y_last else f"Tahun {y_first}"
+        has_ongoing_yr = str(y_last) == str(current_year)
+    else:
+        yr_sub = "Rekap pesanan unik tahunan"
+        has_ongoing_yr = False
+
+    ongoing_badge = (
+        f'<span class="d1-ongoing-pill">* {current_year} berjalan</span>'
+        if has_ongoing_yr else ""
+    )
+    yearly_svg = _build_yearly_orders_svg(yearly, current_year=current_year)
+    yearly_ins_html = _render_insight_box(insights["yearly"])
+
+    # ---- Panel Baris 2: 3 Kartu Komposisi ----
+    prod_donut_html = _build_share_donut_html(prod_qty, unit_label="pcs", center_sub="TOTAL PCS")
+    prod_ins_html = _render_insight_box(insights["produk_qty"])
+
+    treemap_html = _build_treemap_html(treemap_rows)
+    tm_ins_html = _render_insight_box(insights["treemap"])
+    if treemap_rows:
+        best_tm = max(treemap_rows, key=lambda r: float(r["value"]))
+        top_tm_badge = f"Top: {best_tm['produk']} · {best_tm['material']}"
+        if len(top_tm_badge) > 34:
+            top_tm_badge = top_tm_badge[:32] + "…"
+    else:
+        top_tm_badge = "Top: -"
+
+    teknik_donut_html = _build_share_donut_html(teknik_orders, unit_label="pesanan", center_sub="PESANAN")
+    teknik_ins_html = _render_insight_box(insights["teknik"])
+
+    return f"""
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
+  .d1-root, .d1-root * {{
+    box-sizing: border-box;
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }}
+
+  .d1-root {{
+    background: #F6F8FC;
+    color: #0F172A;
+    padding: 4px 2px 12px 2px;
+    border-radius: 18px;
+    width: 100%;
+  }}
+
+  .d1-card {{
+    background: #FFFFFF;
+    border: 1px solid #E8EEF6;
+    border-radius: 16px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.028);
+    transition: box-shadow 0.2s ease;
+  }}
+  .d1-card:hover {{
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.05);
+  }}
+
+  /* 4 Kartu KPI */
+  .d1-kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }}
+  @media (max-width: 960px) {{
+    .d1-kpi-grid {{
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+  }}
+  @media (max-width: 480px) {{
+    .d1-kpi-grid {{
+      grid-template-columns: 1fr;
+    }}
+  }}
+
+  .d1-kpi-card {{
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 122px;
+  }}
+  .d1-kpi-top {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }}
+  .d1-kpi-title {{
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #64748B;
+  }}
+  .d1-kpi-icon {{
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }}
+  .d1-kpi-val {{
+    font-size: 23px;
+    font-weight: 800;
+    color: #0F172A;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    margin-bottom: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .d1-kpi-unit {{
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    margin-left: 2px;
+  }}
+  .d1-kpi-foot {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    flex-wrap: nowrap;
+  }}
+  .d1-delta {{
+    font-weight: 700;
+    white-space: nowrap;
+  }}
+  .d1-delta-up {{ color: #10B981; }}
+  .d1-delta-down {{ color: #EF4444; }}
+  .d1-delta-indigo {{ color: #3730A3; }}
+  .d1-delta-neutral {{ color: #94A3B8; }}
+  .d1-kpi-desc {{
+    color: #94A3B8;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+
+  /* Baris 1: Tren Bulanan & Pesanan Tahunan */
+  .d1-row1-grid {{
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    gap: 16px;
+    margin-bottom: 16px;
+    align-items: stretch;
+  }}
+  @media (max-width: 960px) {{
+    .d1-row1-grid {{
+      grid-template-columns: 1fr;
+    }}
+  }}
+
+  /* Baris 2: 3 Kartu Komposisi */
+  .d1-row2-grid {{
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.38fr) minmax(0, 1fr);
+    gap: 16px;
+    margin-bottom: 12px;
+    align-items: stretch;
+  }}
+  @media (max-width: 1100px) {{
+    .d1-row2-grid {{
+      grid-template-columns: 1fr;
+    }}
+  }}
+
+  .d1-panel {{
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .d1-panel-head {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }}
+  .d1-h-title {{
+    font-size: 15.5px;
+    font-weight: 800;
+    color: #0F172A;
+    margin: 0 0 3px 0;
+    letter-spacing: -0.015em;
+  }}
+  .d1-h-sub {{
+    font-size: 12px;
+    font-weight: 500;
+    color: #94A3B8;
+    margin: 0;
+  }}
+  .d1-divider {{
+    height: 1px;
+    background: #F1F5F9;
+    margin: 12px 0;
+    width: 100%;
+  }}
+
+  .d1-summary-bar {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+    flex-wrap: wrap;
+  }}
+  .d1-cyan-dot {{
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #38BDF8;
+    display: inline-block;
+  }}
+  .d1-sum-lbl {{
+    font-size: 12px;
+    font-weight: 500;
+    color: #64748B;
+  }}
+  .d1-sum-val {{
+    font-size: 13px;
+    font-weight: 800;
+    color: #0F172A;
+  }}
+  .d1-badge-soft {{
+    background: #EFF6FF;
+    border: 1px solid #DBEAFE;
+    color: #1E3A8A;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 8px;
+    white-space: nowrap;
+  }}
+  .d1-ongoing-pill {{
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #B45309;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }}
+
+  /* SVG Interactivity */
+  .d1-svg {{
+    width: 100%;
+    max-height: 250px;
+    height: auto;
+    display: block;
+    overflow: visible;
+  }}
+  .d1-pt-group {{
+    cursor: pointer;
+  }}
+  .d1-pt-dot-hoveronly {{
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }}
+  .d1-pt-group:hover .d1-pt-dot-hoveronly {{
+    opacity: 1;
+  }}
+  .d1-pt-group:hover .d1-hover-guide {{
+    opacity: 0.7;
+  }}
+  .d1-pt-callout {{
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+  }}
+  .d1-pt-callout-default {{
+    opacity: 1;
+  }}
+  .d1-interactive-svg:has(.d1-pt-group:hover) .d1-pt-callout-default {{
+    opacity: 0;
+  }}
+  .d1-interactive-svg:has(.d1-pt-group:hover) .d1-peak-static {{
+    opacity: 0.25;
+  }}
+  .d1-pt-group:hover .d1-pt-callout {{
+    opacity: 1 !important;
+  }}
+  .d1-pt-group:hover .d1-yr-bar {{
+    opacity: 0.88;
+  }}
+
+  /* Donut & Legend Rapat (tanpa gap menganga) */
+  .d1-donut-cluster {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+  }}
+  .d1-donut-wrap {{
+    position: relative;
+    width: 166px;
+    height: 166px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }}
+  .d1-donut-svg {{
+    width: 100%;
+    height: 100%;
+    display: block;
+  }}
+  .d1-donut-seg {{
+    transition: stroke-width 0.18s ease, opacity 0.18s ease;
+    cursor: pointer;
+  }}
+  .d1-donut-seg:hover {{
+    stroke-width: 27;
+    opacity: 0.92;
+  }}
+  .d1-donut-center {{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }}
+  .d1-donut-num {{
+    font-size: 22px;
+    font-weight: 800;
+    color: #0F172A;
+    line-height: 1.05;
+  }}
+  .d1-donut-lbl {{
+    font-size: 9px;
+    font-weight: 700;
+    color: #94A3B8;
+    letter-spacing: 0.08em;
+    margin-top: 2px;
+  }}
+  .d1-donut-top-pill {{
+    margin-top: 4px;
+    font-size: 9.5px;
+    font-weight: 800;
+    color: #312E81;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }}
+
+  .d1-share-list {{
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .d1-share-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    background: #F8FAFC;
+    border: 1px solid #EEF2F7;
+    font-size: 11.5px;
+  }}
+  .d1-share-row-top {{
+    background: #F4F6FF;
+    border-color: #DBE4FF;
+  }}
+  .d1-share-left {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }}
+  .d1-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }}
+  .d1-share-name {{
+    color: #334155;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .d1-mini-rank {{
+    background: #312E81;
+    color: #FFFFFF;
+    font-size: 9px;
+    font-weight: 800;
+    padding: 1px 5px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }}
+  .d1-share-right {{
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }}
+  .d1-share-val {{
+    color: #0F172A;
+    font-weight: 800;
+  }}
+  .d1-share-pct {{
+    color: #64748B;
+    font-size: 10.5px;
+    font-weight: 700;
+    min-width: 32px;
+    text-align: right;
+  }}
+
+  /* Treemap Modern */
+  .d1-tm-wrap {{
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    flex: 1;
+  }}
+  .d1-tm-canvas {{
+    position: relative;
+    width: 100%;
+    height: 278px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #F1F5F9;
+  }}
+  .d1-tm-tile {{
+    position: absolute;
+    padding: 2px;
+    cursor: pointer;
+  }}
+  .d1-tm-inner {{
+    width: 100%;
+    height: 100%;
+    border-radius: 8px;
+    padding: 7px 9px;
+    color: #FFFFFF;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    transition: filter 0.16s ease, transform 0.16s ease;
+  }}
+  .d1-tm-tile:hover .d1-tm-inner {{
+    filter: brightness(1.09);
+  }}
+  .d1-tm-prod {{
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .d1-tm-mat {{
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.86);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: auto;
+    padding-top: 1px;
+  }}
+  .d1-tm-val {{
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .d1-tm-legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding-top: 2px;
+  }}
+  .d1-tm-leg-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: #475569;
+    background: #F8FAFC;
+    border: 1px solid #EEF2F7;
+    border-radius: 999px;
+    padding: 2px 9px;
+  }}
+  .d1-tm-leg-pill b {{
+    color: #0F172A;
+    font-weight: 800;
+  }}
+
+  /* Kotak Insight Bisnis */
+  .d1-insight {{
+    margin-top: 10px;
+    padding: 9px 11px;
+    border-radius: 11px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    width: 100%;
+  }}
+  .d1-insight-info {{
+    background: #F5F8FF;
+    border: 1px solid #E0E7FF;
+    color: #334155;
+  }}
+  .d1-insight-ok {{
+    background: #F0FDF7;
+    border: 1px solid #BBF7D0;
+    color: #334155;
+  }}
+  .d1-insight-warn {{
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #334155;
+  }}
+  .d1-insight-neutral {{
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    color: #64748B;
+  }}
+  .d1-insight-badge {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }}
+  .d1-insight-info .d1-insight-badge {{ background: #E0E7FF; color: #312E81; }}
+  .d1-insight-ok .d1-insight-badge {{ background: #D1FAE5; color: #065F46; }}
+  .d1-insight-warn .d1-insight-badge {{ background: #FEF3C7; color: #92400E; }}
+  .d1-insight-neutral .d1-insight-badge {{ background: #E2E8F0; color: #475569; }}
+  .d1-insight-text b {{
+    color: #0F172A;
+    font-weight: 700;
+  }}
+
+  .d1-footnote {{
+    font-size: 11.5px;
+    color: #94A3B8;
+    padding: 4px 6px 0 6px;
+    line-height: 1.45;
+  }}
+  .d1-empty {{
+    color: #94A3B8;
+    font-size: 12.5px;
+    padding: 24px 8px;
+    text-align: center;
+  }}
+</style>
+
+<div class="d1-root" id="d1-dashboard-root">
+  <div class="d1-kpi-grid">
+    <div class="d1-card d1-kpi-card">
+      <div class="d1-kpi-top">
+        <span class="d1-kpi-title">Total Pesanan</span>
+        <span class="d1-kpi-icon" style="background:#EEF4FF;">{ico_orders}</span>
+      </div>
+      <div class="d1-kpi-val">{html.escape(fmt_angka(n_ord))}</div>
+      {_kpi_delta_html(chg["total_pesanan"], "vs periode lalu", prev_tip)}
+    </div>
+
+    <div class="d1-card d1-kpi-card">
+      <div class="d1-kpi-top">
+        <span class="d1-kpi-title">Total Revenue</span>
+        <span class="d1-kpi-icon" style="background:#E6F6FE;">{ico_rev}</span>
+      </div>
+      <div class="d1-kpi-val" title="{html.escape(fmt_rupiah_inline(tot_rev))}">{html.escape(fmt_rupiah_kpi(tot_rev))}</div>
+      {_kpi_delta_html(chg["total_revenue"], "vs periode lalu", prev_tip)}
+    </div>
+
+    <div class="d1-card d1-kpi-card">
+      <div class="d1-kpi-top">
+        <span class="d1-kpi-title">Total Quantity</span>
+        <span class="d1-kpi-icon" style="background:#E6FAF2;">{ico_qty}</span>
+      </div>
+      <div class="d1-kpi-val">{html.escape(fmt_angka(n_qty))} <span class="d1-kpi-unit">pcs</span></div>
+      {_kpi_delta_html(chg["total_quantity"], pcs_per_order, f"Rata-rata kuantitas per pesanan ({prev_tip})", accent_indigo=True)}
+    </div>
+
+    <div class="d1-card d1-kpi-card">
+      <div class="d1-kpi-top">
+        <span class="d1-kpi-title">Rata-rata Nilai Pesanan</span>
+        <span class="d1-kpi-icon" style="background:#F5EEFF;">{ico_avg}</span>
+      </div>
+      <div class="d1-kpi-val" title="{html.escape(fmt_rupiah_inline(cur['avg_order_value']))}">{html.escape(fmt_rupiah_kpi(cur["avg_order_value"]))}</div>
+      {_kpi_delta_html(chg["avg_order_value"], rp_per_pcs, f"Rata-rata harga per pcs ({prev_tip})", accent_indigo=True)}
+    </div>
+  </div>
+
+  <div class="d1-row1-grid">
+    <div class="d1-card d1-panel">
+      <div>
+        <div class="d1-panel-head">
+          <div>
+            <h3 class="d1-h-title">Tren Penjualan (Revenue per Bulan)</h3>
+            <p class="d1-h-sub">{html.escape(trend_sub)}</p>
+          </div>
+          <span class="d1-badge-soft">{active_months} bulan aktif</span>
+        </div>
+        <div class="d1-divider"></div>
+        <div class="d1-summary-bar">
+          <span class="d1-cyan-dot"></span>
+          <span class="d1-sum-lbl">Total Revenue</span>
+          <span class="d1-sum-val">{html.escape(fmt_rupiah_inline(tot_rev))}</span>
+          <span class="d1-sum-lbl">· Rata-rata {html.escape(fmt_rupiah_inline(avg_month_rev))}/bln</span>
+        </div>
+        {trend_svg}
+      </div>
+      {trend_ins_html}
+    </div>
+
+    <div class="d1-card d1-panel">
+      <div>
+        <div class="d1-panel-head">
+          <div>
+            <h3 class="d1-h-title">Total Pesanan per Tahun</h3>
+            <p class="d1-h-sub">{html.escape(yr_sub)}</p>
+          </div>
+          {ongoing_badge}
+        </div>
+        <div class="d1-divider"></div>
+        <div class="d1-summary-bar">
+          <span class="d1-cyan-dot" style="background:#312E81;"></span>
+          <span class="d1-sum-lbl">Akumulasi Pesanan</span>
+          <span class="d1-sum-val">{html.escape(fmt_angka(n_ord))} pesanan</span>
+        </div>
+        {yearly_svg}
+      </div>
+      {yearly_ins_html}
+    </div>
+  </div>
+
+  <div class="d1-row2-grid">
+    <div class="d1-card d1-panel">
+      <div>
+        <div class="d1-panel-head">
+          <div>
+            <h3 class="d1-h-title">Produk Terlaris (Quantity)</h3>
+            <p class="d1-h-sub">Porsi volume produksi berdasarkan pcs</p>
+          </div>
+        </div>
+        <div class="d1-divider"></div>
+        {prod_donut_html}
+      </div>
+      {prod_ins_html}
+    </div>
+
+    <div class="d1-card d1-panel">
+      <div>
+        <div class="d1-panel-head">
+          <div>
+            <h3 class="d1-h-title">Revenue: Produk → Material</h3>
+            <p class="d1-h-sub">Hierarki kontribusi omzet per jenis bahan</p>
+          </div>
+          <span class="d1-badge-soft">{html.escape(top_tm_badge)}</span>
+        </div>
+        <div class="d1-divider"></div>
+        {treemap_html}
+      </div>
+      {tm_ins_html}
+    </div>
+
+    <div class="d1-card d1-panel">
+      <div>
+        <div class="d1-panel-head">
+          <div>
+            <h3 class="d1-h-title">Jenis Teknik</h3>
+            <p class="d1-h-sub">Distribusi pesanan per metode pengerjaan</p>
+          </div>
+        </div>
+        <div class="d1-divider"></div>
+        {teknik_donut_html}
+      </div>
+      {teknik_ins_html}
+    </div>
+  </div>
+
+  <div class="d1-footnote">
+    Catatan: Revenue = nilai pesanan (bukan laba bersih maupun kas yang sudah diterima). Pesanan berstatus <b>cancelled</b> tidak dihitung secara default kecuali dipilih pada filter.
+  </div>
+</div>
+"""
