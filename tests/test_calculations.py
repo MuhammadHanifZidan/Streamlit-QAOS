@@ -1,15 +1,25 @@
+"""Unit Test Validasi Perhitungan & Kualitas Data (`core/calculations.py` & `core/data_source.py`).
+
+Tujuan Pengujian (Data Quality Assurance oleh Data Scientist):
+    Memastikan seluruh rumus KPI, filter tanggal inklusif, penanganan missing values ('Tidak diketahui'),
+    eksklusi pesanan batal ('cancelled'), pengisian periode kosong (zero-filling time-series),
+    serta pencegahan double-counting pada pesanan multi-item bekerja akurat 100%.
+"""
 import pandas as pd
 from core import calculations as c
+from core import data_source as ds
 from core.mock import generate_mock_order_items
 
 
 def _df(rows):
+    """Helper pembuat DataFrame uji berskema standar untuk mengisolasi skenario kasus tepi (edge-cases)."""
     base = dict(order_code="X", status="finished", produk="Kaos", teknik="DTF",
                 material="Drill", is_grosir_applied=False)
     return pd.DataFrame([{**base, **r} for r in rows])
 
 
 def test_kpi_basic():
+    """Validasi anti double-counting: 1 pesanan dengan 2 baris item wajib dihitung 1 pesanan unik."""
     df = _df([
         dict(order_id=1, order_date="2025-01-10", quantity=2, line_total=100.0),
         dict(order_id=1, order_date="2025-01-10", quantity=3, line_total=200.0),  # order sama, 2 item
@@ -23,6 +33,7 @@ def test_kpi_basic():
 
 
 def test_cancelled_excluded_by_default():
+    """Pastikan pesanan batal ('cancelled') tidak masuk ke perhitungan omzet secara default."""
     df = _df([
         dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=100.0),
         dict(order_id=2, order_date="2025-01-11", quantity=1, line_total=999.0, status="cancelled"),
@@ -44,6 +55,7 @@ def test_null_categories_become_unknown():
 
 
 def test_trend_fills_empty_months():
+    """Pastikan bulan kosong di tengah rentang waktu tetap muncul dengan nilai 0.0 (zero-filling)."""
     df = _df([
         dict(order_id=1, order_date="2025-01-10", quantity=1, line_total=10.0),
         dict(order_id=2, order_date="2025-03-10", quantity=1, line_total=30.0),
@@ -104,6 +116,7 @@ def test_pct_change():
 
 
 def test_previous_period_same_length():
+    """Pastikan durasi hari pada periode pembanding sama persis (apple-to-apple) dengan periode aktif."""
     ps, pe = c.previous_period("2025-02-01", "2025-02-28")   # 28 hari
     assert pe == pd.Timestamp("2025-01-31")
     assert ps == pd.Timestamp("2025-01-04")
@@ -209,3 +222,25 @@ def test_alt_tab_empty_inputs_do_not_crash():
     assert c.daily_activity(d) == []
     assert c.pipeline_kpi(d)["pct_produksi_dari_aktif"] == 0.0
     assert c.recent_trend(d)["points"] == [] and c.recent_trend(d)["change_pct"] is None
+
+
+# ---------- normalisasi status & mode mock ----------
+def test_status_normalization_and_date_filter(monkeypatch):
+    assert ds.normalize_status("Selesai") == "finished"
+    assert ds.normalize_status("Proses Sablon/Bordir") == "production"
+    assert ds.normalize_status("Dibatalkan") == "cancelled"
+    assert ds.normalize_status("Menunggu Produksi") == "confirmed"
+    assert ds.normalize_status("Siap Dikirim") == "confirmed"
+    assert ds.normalize_status("READY_TO_SHIP") == "confirmed"
+    assert ds.normalize_status("Quotation") == "draft"
+    assert ds.normalize_status("Menunggu DP") == "draft"
+    assert ds.normalize_status("WAITING_DP") == "draft"
+    assert ds.normalize_status("IN_PRODUCTION") == "production"
+    assert ds.normalize_status("COMPLETED") == "finished"
+    assert ds.normalize_status("") == "draft"
+
+    monkeypatch.setenv("DATA_SOURCE", "mock")
+    monkeypatch.setenv("USE_MOCK", "true")
+    oct_only = ds.get_order_items(start="2025-10-01", end="2025-10-31")
+    assert not oct_only.empty
+    assert (oct_only["order_date"].dt.month == 10).all()
