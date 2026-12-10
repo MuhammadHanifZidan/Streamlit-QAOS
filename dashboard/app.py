@@ -387,6 +387,19 @@ if iframe_target in (1, 2):
         [data-testid="stAppViewContainer"],
         [data-testid="stMain"] {
             background-color: #F6F8FC !important;
+            overflow: hidden !important;
+            height: auto !important;
+            scrollbar-width: none !important;
+            -ms-overflow-style: none !important;
+        }
+        html::-webkit-scrollbar,
+        body::-webkit-scrollbar,
+        .stApp::-webkit-scrollbar,
+        [data-testid="stAppViewContainer"]::-webkit-scrollbar,
+        [data-testid="stMain"]::-webkit-scrollbar {
+            display: none !important;
+            width: 0 !important;
+            height: 0 !important;
         }
         .block-container,
         [data-testid="stMainBlockContainer"] {
