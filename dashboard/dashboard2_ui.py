@@ -2124,15 +2124,23 @@ def wrap_for_streamlit_html(markup: str) -> str:
       || root.closest(".block-container")
       || root;
     var postHeight = function () {{
+      var rect = container.getBoundingClientRect();
+      var rawH = Math.max(rect.height + Math.max(0, rect.top), container.scrollHeight || 0);
+      var msg = {{
+        type: "dashboard2-resize",
+        height: Math.ceil(rawH + 56)
+      }};
       if (window.parent && window.parent !== window) {{
-        window.parent.postMessage({{
-          type: "dashboard2-resize",
-          height: Math.ceil(container.getBoundingClientRect().height + 16)
-        }}, "*");
+        window.parent.postMessage(msg, "*");
+      }}
+      if (window.top && window.top !== window && window.top !== window.parent) {{
+        window.top.postMessage(msg, "*");
       }}
     }};
     new ResizeObserver(postHeight).observe(container);
     postHeight();
+    window.setTimeout(postHeight, 200);
+    window.setTimeout(postHeight, 700);
   }}
 }})();
 </script>"""
