@@ -1,32 +1,43 @@
-"""Modul Pengambilan & Normalisasi Data Terpusat (Single Point of Data Entry).
+"""Modul akuisisi data (data ingestion), pembersihan awal, dan normalisasi skema.
 
-Tujuan Modul:
-    Menjadi satu-satunya pintu masuk data (`get_order_items()`) bagi dashboard Streamlit,
-    dengan sumber utama dari REST API backend (`GET /api/orders`) serta dukungan mode `mock`
-    (data simulasi) apabila ingin menguji dashboard secara mandiri tanpa menyalakan server backend.
+Modul ini mengimplementasikan pola Facade melalui `get_order_items()` sebagai satu-satunya
+pintu masuk data menuju layer analitik dan UI dashboard. Sumber data utama berasal dari
+endpoint REST API backend (`GET /api/orders`), disertai dukungan mode data simulasi (`mock`)
+untuk keperluan pengembangan mandiri maupun pengujian terisolasi tanpa ketergantungan server.
 
-Keputusan Teknis Data Scientist:
-    1. Normalisasi Payload API ke DataFrame Analitik:
-       - Mengambil payload JSON bersarang (1 pesanan memuat daftar `items[]`) dari REST API,
-         lalu meratakannya (flattening) menjadi 10 kolom standar (`COLUMNS`).
-       - Menangani konversi tipe data numerik dari string JSON, penyetaraan variasi teks status
-         produksi (`normalize_status`), dan konversi zona waktu UTC -> WIB (`Asia/Jakarta`)
-         agar tanggal transaksi awal bulan tidak bergeser mundur H-1.
-    2. Perlindungan Privasi Data / PII Stripping (Data Governance):
-       Payload API mengandung data pribadi/sensitif pelanggan (Nama Customer, No. WhatsApp, Alamat).
-       Sesuai prinsip etika Data Science, kolom-kolom PII tersebut sengaja TIDAK dimuat ke dalam
-       skema `COLUMNS` karena tidak dibutuhkan untuk analisis agregat penjualan.
-    3. Transparansi Sumber Data:
-       Menyediakan fungsi `is_mock_mode()` agar UI dashboard selalu menampilkan label peringatan
-       eksplisit ketika berjalan menggunakan data contoh (`USE_MOCK=true`), sehingga data simulasi
-       tidak pernah disalahartikan sebagai data operasional nyata.
+Tiga pilar rekayasa & tata kelola data pada modul ini:
+1. Denormalisasi & Penegakan Skema (Schema Enforcement):
+   Meratakan (flattening) struktur JSON bersarang (`order header -> items[]`) menjadi
+   DataFrame tabular datar dengan 10 kolom kanonis (`COLUMNS`) bertipe data ketat.
+   Mencakup ekstraksi atribut dari teks catatan semi-terstruktur, pembersihan format
+   mata uang lokal, harmonisasi variasi label status, serta koreksi pergeseran zona waktu
+   UTC ke waktu lokal operasional (`Asia/Jakarta`).
+2. Tata Kelola Privasi / Data Minimization (PII Stripping):
+   Respons API transaksi memuat informasi identitas pribadi pelanggan (Nama, Nomor telepon/WA,
+   Alamat pengiriman). Sesuai prinsip minimalisasi data, atribut PII dipangkas langsung pada
+   batas akuisisi sebelum masuk ke memori aplikasi atau cache, karena seluruh kebutuhan
+   analitik bisnis hanya memerlukan agregasi non-personal.
+3. Ketahanan Integrasi & Transparansi Sumber Data:
+   Menangani autentikasi JWT secara otomatis (termasuk pembaruan token saat kedaluwarsa / HTTP 401)
+   serta menyediakan penanda `is_mock_mode()` agar antarmuka wajib memberi tahu pengguna
+   secara eksplisit apabila angka yang tampil berasal dari dataset simulasi.
 """
 from __future__ import annotations
 
+# Pustaka standar Python:
+# - `os`: membaca konfigurasi koneksi & kredensial dari environment variables (prinsip 12-Factor App,
+#   mencegah kredensial sensitif tertulis secara hardcoded di dalam kode sumber).
+# - `re`: pencocokan pola regex untuk sanitasi string nominal Rupiah dan validasi format tanggal.
+# - `Path`: resolusi path sistem file lintas sistem operasi (kompatibel di Windows maupun Linux).
+# - `Any`: anotasi tipe untuk payload JSON mentah yang strukturnya bersifat dinamis sebelum divalidasi.
 import os
 import re
 from pathlib import Path
 from typing import Any
+
+# Pustaka eksternal:
+# - `pandas`: konstruksi struktur tabular DataFrame, koersi tipe numerik/waktu, dan penanganan nilai hilang (NaN/NaT).
+# - `requests`: klien HTTP sinkron untuk komunikasi dengan REST API backend beserta manajemen timeout & status error.
 import pandas as pd
 import requests
 
@@ -35,7 +46,12 @@ DEFAULT_EXPRESS_URL = "http://localhost:5000"
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
-    """Muat variabel dari file .env di root project tanpa menimpa env yang sudah ada."""
+    """Parser ringan file `.env` tanpa menambah dependensi eksternal (`python-dotenv`).
+
+    Menggunakan `os.environ.setdefault` (bukan penimpaan langsung) agar variabel environment
+    yang disuntikkan oleh sistem operasi atau container deployment (produksi) selalu memiliki
+    prioritas lebih tinggi dibandingkan nilai default lokal pada file `.env`.
+    """
     if not dotenv_path.is_file():
         return
     try:
@@ -45,8 +61,10 @@ def _load_dotenv(dotenv_path: Path) -> None:
 
     for raw_line in lines:
         line = raw_line.strip()
+        # Abaikan baris kosong dan baris komentar.
         if not line or line.startswith("#"):
             continue
+        # Dukung sintaks shell `export KEY=VALUE`.
         if line.startswith("export "):
             line = line[7:].strip()
         if "=" not in line:
@@ -56,6 +74,7 @@ def _load_dotenv(dotenv_path: Path) -> None:
         val = val.strip()
         if not key:
             continue
+        # Kupas tanda kutip tunggal/ganda pengapit nilai jika ada.
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
             val = val[1:-1]
         os.environ.setdefault(key, val)
@@ -65,31 +84,35 @@ _load_dotenv(PROJECT_ROOT / ".env")
 
 
 def is_mock_mode() -> bool:
-    """Cek apakah aplikasi sedang menggunakan data contoh (mock/dummy).
-    Digunakan UI untuk wajib menampilkan badge transparansi sumber data ke pengguna."""
+    """Periksa apakah sumber data aktif diarahkan ke generator simulasi (`mock`).
+
+    Dievaluasi secara dinamis dari environment variable agar perubahan variabel saat pengujian
+    (`monkeypatch` di `pytest`) langsung terbaca tanpa perlu memuat ulang modul.
+    """
     use_mock = os.getenv("USE_MOCK", "false").strip().lower() == "true"
     source = os.getenv("DATA_SOURCE", "mock" if use_mock else "api").strip().lower()
     return use_mock or source == "mock"
 
 
 def get_active_data_source() -> str:
-    """Tentukan mode sumber data aktif: 'api' (default integrasi backend) atau 'mock' (uji coba mandiri)."""
+    """Kembalikan identifier sumber data aktif (`'api'` atau `'mock'`)."""
     if is_mock_mode():
         return "mock"
     return "api"
 
 
-# Konstanta kompatibilitas untuk modul yang mengimpor langsung dari core.data_source
+# Variabel tingkat modul untuk menjaga kompatibilitas impor langsung oleh kode lama/eksternal.
 USE_MOCK = is_mock_mode()
 DATA_SOURCE = get_active_data_source()
 EXPRESS_URL = os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
 EXPRESS_TOKEN = os.getenv("EXPRESS_TOKEN", "")
 
+# Cache token JWT di memori proses untuk mencegah request login berulang setiap kali data dimuat ulang.
 _CACHED_LOGIN_TOKEN: str = ""
 
-# Kontrak Skema Kanonis (10 Kolom Analitik Non-PII).
-# Keputusan DS: Kolom identitas pelanggan (Nama, No. WA, Alamat) sengaja dibuang di sini
-# demi menjaga privasi data UMKM & pelanggan (Data Minimization).
+# Kontrak skema output (1 baris = 1 item pesanan / order line-item).
+# Setiap perubahan skema API backend di masa mendatang cukup disesuaikan pemetaannya menuju
+# 10 kolom ini tanpa perlu menyentuh kode rumus di `calculations.py` maupun komponen UI.
 COLUMNS = [
     "order_id",
     "order_code",
@@ -103,6 +126,8 @@ COLUMNS = [
     "line_total",
 ]
 
+# Kamus singkatan bulan dwibahasa (Indonesia & Inggris) untuk menormalisasi format tanggal
+# teks tampilan (misal "09 Des 2026" atau "15 Agu 2026") menjadi format standar ISO-8601.
 _ID_MONTHS = {
     "jan": "01",
     "feb": "02",
@@ -124,13 +149,16 @@ _ID_MONTHS = {
 
 
 def normalize_status(val) -> str:
-    """Standarisasi variasi penulisan status pesanan ke 5 kode siklus hidup standar.
+    """Harmonisasi beragam variasi teks status pesanan ke dalam 5 status siklus hidup kanonis.
 
-    Keputusan Data Scientist (Data Cleaning pada Status Operasional):
-    Pada respons API maupun transisi status di database backend OMS, satu tahap yang sama
-    bisa memiliki label tampilan atau kode berbeda (mis. 'WAITING_DP', 'Quotation', 'Belum DP'
-    -> semuanya bermakna pesanan belum masuk antrean karena tertahan di tahap awal/'draft').
-    Penyeragaman ini mencegah pecahnya kategori pada grafik status & perhitungan KPI pipeline.
+    Data operasional dari OMS sering memiliki variasi istilah untuk fase pengerjaan yang setara
+    (contoh: `'WAITING_DP'`, `'Quotation'`, dan `'Belum DP'` semuanya berada pada tahap pra-produksi
+    atau `'draft'`). Tanpa harmonisasi ini, kardinalitas status akan terpecah dan mendistorsi
+    perhitungan rasio antrean aktif (WIP).
+
+    Strategi pencocokan dibuat dua tahap:
+    1. Exact set lookup (O(1)) untuk menangani kode status baku dari backend secara cepat.
+    2. Substring matching berurutan sebagai fallback untuk label deskriptif/gabungan.
     """
     if val is None or pd.isna(val):
         return "draft"
@@ -139,6 +167,7 @@ def normalize_status(val) -> str:
         return "draft"
     low = s.lower()
 
+    # Tahap 1: Pencocokan eksak terhadap himpunan istilah standar.
     if low in {"draft", "quotation", "quotation_sent", "waiting_dp", "dp_pending", "menunggu dp", "belum dp"}:
         return "draft"
     if low in {"confirmed", "ready_to_ship", "ready", "siap dikirim", "siap kirim"}:
@@ -150,6 +179,9 @@ def normalize_status(val) -> str:
     if low in {"cancelled", "canceled", "batal", "dibatalkan"}:
         return "cancelled"
 
+    # Tahap 2: Heuristik kata kunci apabila status mengandung frasa majemuk.
+    # Catatan urutan: kata kunci pembatalan (`batal`/`cancel`) wajib diperiksa paling awal
+    # agar frasa seperti "Dibatalkan karena menunggu DP" tidak salah masuk ke kategori `draft`.
     if any(k in low for k in ("batal", "cancel")):
         return "cancelled"
     if any(
@@ -175,10 +207,13 @@ def normalize_status(val) -> str:
         for k in ("in_production", "proses", "produksi", "dikerjakan", "sablon", "bordir", "jahit", "potong", "packing")
     ):
         return "production"
+
+    # Pertahankan nilai asli apabila benar-benar merupakan kode status baru di luar aturan di atas.
     return s
 
 
 def _clean_text(val: Any) -> str | None:
+    """Pangkas whitespace berlebih pada nilai skalar dan ubah string kosong menjadi `None`."""
     if val is None or pd.isna(val):
         return None
     s = str(val).strip()
@@ -186,26 +221,40 @@ def _clean_text(val: Any) -> str | None:
 
 
 def _clean_str(series: pd.Series) -> pd.Series:
-    """Bersihkan whitespace di awal/akhir teks kategori (mis. 'Dryfit Grade A ' -> 'Dryfit Grade A')
-    agar satu bahan yang sama tidak terhitung sebagai dua kategori berbeda saat `groupby`."""
+    """Normalisasi kolom teks kategorikal agar perbedaan spasi di ujung kata (trailing space)
+    tidak membentuk duplikasi kategori semu saat agregasi `groupby`."""
     return series.astype("object").map(_clean_text)
 
 
 def _to_numeric(series: pd.Series) -> pd.Series:
-    """Konversi kolom angka/uang secara aman, menangani format mata uang lokal ('Rp 3.200.000')
-    maupun tipe `numeric` PostgreSQL yang sering dikirim sebagai string di JSON API."""
+    """Konversi Series bertipe campuran/teks mata uang menjadi numerik secara aman.
+
+    Menangani dua format angka yang kerap muncul bersamaan dari backend:
+    - String terformat lokal Indonesia, misal `'Rp 3.200.000'` atau `'1.500,50'`.
+    - String desimal standar dari tipe `NUMERIC(12,2)` PostgreSQL di JSON, misal `'150000.00'`.
+    """
     if pd.api.types.is_numeric_dtype(series):
         return pd.to_numeric(series, errors="coerce")
+
     cleaned = (
         series.astype(str)
+        # 1. Hapus simbol mata uang 'Rp' (case-insensitive) beserta seluruh karakter spasi.
         .str.replace(r"(?i)rp|\s", "", regex=True)
+        # 2. Hapus tanda titik HANYA jika berfungsi sebagai pemisah ribuan (diikuti tepat 3 digit
+        #    hingga batas non-digit/akhir string), sehingga titik desimal seperti '.00' tetap utuh.
         .str.replace(r"\.(?=\d{3}(?:\D|$))", "", regex=True)
+        # 3. Standarisasi koma desimal lokal menjadi titik desimal standar Python/IEEE.
         .str.replace(",", ".", regex=False)
     )
     return pd.to_numeric(cleaned, errors="coerce")
 
 
 def _empty_order_items_df() -> pd.DataFrame:
+    """Buat kerangka DataFrame kosong dengan deklarasi `dtype` eksplisit sesuai kontrak `COLUMNS`.
+
+    Deklarasi tipe eksplisit (khususnya `datetime64[ns]` dan tipe numerik) mencegah kegagalan
+    `AttributeError` pada accessor `.dt` atau operasi matematika di hilir saat dataset kosong.
+    """
     return pd.DataFrame(
         {
             "order_id": pd.Series(dtype="int64"),
@@ -223,12 +272,18 @@ def _empty_order_items_df() -> pd.DataFrame:
 
 
 def _assign_order_ids(order_codes: pd.Series, raw_ids: pd.Series | None = None) -> pd.Series:
-    """Pastikan tiap order_code punya order_id integer unik dan konsisten."""
+    """Bangun pemetaan deterministik `order_code -> order_id` bertipe integer.
+
+    Memprioritaskan primary key asli dari database (`raw_ids`) bila tersedia, dan membangkitkan
+    surrogate ID sekuensial (`max_id + 1`) untuk baris yang belum memiliki ID numerik. Menjamin
+    seluruh item dalam satu nomor pesanan (`order_code`) berbagi `order_id` yang sama persis.
+    """
     ids = _to_numeric(raw_ids) if raw_ids is not None else pd.Series(pd.NA, index=order_codes.index)
     code_to_id: dict[str, int] = {}
     for code, oid in zip(order_codes, ids):
         if pd.notna(code) and pd.notna(oid) and code not in code_to_id:
             code_to_id[code] = int(oid)
+
     next_id = (max(code_to_id.values()) + 1) if code_to_id else 1
     for code in order_codes.dropna().unique():
         if code not in code_to_id:
@@ -237,9 +292,13 @@ def _assign_order_ids(order_codes: pd.Series, raw_ids: pd.Series | None = None) 
     return order_codes.map(code_to_id).astype(int)
 
 
-# ---------- Integrasi HTTP API Backend Express (SmartOrder OMS) ----------
+# ---------- Integrasi & Parsing Payload REST API Backend ----------
 def _extract_saved_method(custom_print_notes: Any) -> str | None:
-    """Ambil metode sablon/bordir kustom yang disimpan pada catatan item ('Metode: ...')."""
+    """Ekstraksi fitur teknik produksi dari kolom teks catatan item (`'...| Metode: Sablon DTF |...'`).
+
+    Digunakan sebagai fallback pengayaan data (data enrichment) apabila field terstruktur
+    `teknik` kosong namun informasi metode tersimpan di dalam catatan operator OMS.
+    """
     text = _clean_text(custom_print_notes)
     if not text:
         return None
@@ -253,21 +312,25 @@ def _extract_saved_method(custom_print_notes: Any) -> str | None:
 
 
 def _parse_id_date_str(val: Any) -> pd.Timestamp:
-    """Parse tanggal format lokal Indonesia ('09 Des 2026') maupun timestamp ISO ber-timezone.
+    """Konversi berbagai representasi string tanggal ke `pd.Timestamp` harian (00:00:00 naive).
 
-    Keputusan Data Scientist (Akurasi Timezone pada Time-Series):
-    Backend Node.js/Express men-serialisasi kolom `DATE` PostgreSQL (zona waktu WIB / UTC+7) menjadi
-    UTC ISO string (contoh: `2026-10-01 00:00 WIB` terkirim sebagai `2026-09-30T17:00:00.000Z`).
-    Jika langsung dipotong tanggal UTC-nya tanpa dikonversi kembali ke `Asia/Jakarta`, transaksi
-    tanggal 1 awal bulan akan bergeser mundur ke akhir bulan sebelumnya dan merusak laporan omzet bulanan!
+    Penanganan khusus zona waktu (Timezone Shifting Mitigation):
+    Driver PostgreSQL pada Node.js/Express sering men-serialisasi kolom `DATE` lokal WIB (UTC+7)
+    menjadi timestamp ISO berzona UTC (contoh: `2026-10-01 00:00 WIB` dikirim di JSON sebagai
+    `'2026-09-30T17:00:00.000Z'`). Apabila komponen tanggal langsung dipotong dalam UTC, seluruh
+    pesanan tanggal 1 setiap bulan akan bergeser mundur ke bulan sebelumnya (H-1) dan mengacaukan
+    agregasi revenue bulanan. Oleh sebab itu, timestamp ber-timezone dikonversi terlebih dahulu
+    ke zona lokal (`Asia/Jakarta`) sebelum dinormalisasi menjadi tanggal kalender.
     """
     text = _clean_text(val)
     if not text or text == "-":
         return pd.NaT
 
+    # Fast-path untuk string tanggal ISO murni (YYYY-MM-DD) tanpa komponen jam/zona waktu.
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return pd.Timestamp(text)
 
+    # Penanganan tanggal teks tampilan berformat lokal Indonesia, misal "09 Des 2026".
     parts = text.replace(",", " ").split()
     if len(parts) == 3 and parts[0].isdigit() and re.fullmatch(r"\d{4}", parts[2]):
         month = _ID_MONTHS.get(parts[1].lower()[:3])
@@ -279,6 +342,8 @@ def _parse_id_date_str(val: Any) -> pd.Timestamp:
     except (ValueError, TypeError):
         return pd.NaT
 
+    # Jika timestamp memiliki informasi timezone (misal akhiran 'Z' / offset UTC),
+    # kembalikan ke timezone operasional lokal terlebih dahulu baru lepas atribut tz-nya.
     if ts.tzinfo is not None:
         tz_name = os.getenv("EXPRESS_TZ", "Asia/Jakarta").strip() or "Asia/Jakarta"
         ts = ts.tz_convert(tz_name).tz_localize(None)
@@ -286,7 +351,7 @@ def _parse_id_date_str(val: Any) -> pd.Timestamp:
 
 
 def _parse_api_order_date(raw_val: Any, fallback_label: Any = None) -> pd.Timestamp:
-    """Konversi tanggal dari JSON Express (termasuk UTC ISO dari kolom DATE Postgres) ke Timestamp lokal."""
+    """Parse tanggal utama dari field mentah API, gunakan field label tampilan bila field utama kosong."""
     ts = _parse_id_date_str(raw_val)
     if pd.notna(ts):
         return ts
@@ -294,16 +359,19 @@ def _parse_api_order_date(raw_val: Any, fallback_label: Any = None) -> pd.Timest
 
 
 def _parse_is_grosir(item: dict[str, Any]) -> bool:
+    """Identifikasi apakah item transaksi mendapatkan skema harga grosir."""
     raw_flag = item.get("is_grosir_applied")
     if raw_flag is not None and not pd.isna(raw_flag):
         if isinstance(raw_flag, str):
             return raw_flag.strip().lower() in {"true", "1", "yes", "grosir"}
         return bool(raw_flag)
+    # Fallback ke penanda jenjang harga (`price_tier`) bila boolean flag tidak disertakan.
     tier = _clean_text(item.get("price_tier"))
     return bool(tier and tier.upper() == "GROSIR")
 
 
 def _extract_item_line_total(item: dict[str, Any], qty_val: Any) -> Any:
+    """Ambil nilai subtotal baris item (`line_total`), atau hitung `unit_price * quantity` bila absen."""
     if item.get("line_total") is not None:
         return item.get("line_total")
     unit_price = item.get("unit_price") if item.get("unit_price") is not None else item.get("base_unit_price")
@@ -316,6 +384,7 @@ def _extract_item_line_total(item: dict[str, Any], qty_val: Any) -> Any:
 
 
 def _unwrap_api_records(payload: Any) -> list[dict[str, Any]]:
+    """Ekstrak list dokumen pesanan dari berbagai konvensi pembungkus (envelope) respons JSON API."""
     if isinstance(payload, list):
         return [r for r in payload if isinstance(r, dict)]
     if isinstance(payload, dict):
@@ -326,15 +395,13 @@ def _unwrap_api_records(payload: Any) -> list[dict[str, Any]]:
 
 
 def normalize_api_payload(payload: Any) -> pd.DataFrame:
-    """Flattening (Denormalisasi) payload JSON bersarang dari `GET /api/orders` backend Web OMS
-    menjadi tabel datar berstandar `COLUMNS` (1 baris = 1 item pesanan).
+    """Transformasi payload JSON dari REST API menjadi DataFrame analitik berstandar `COLUMNS`.
 
-    Catatan Teknis DS:
-    - Mengekstrak metode pengerjaan baik dari kolom `custom_method` maupun teks catatan kustom
-      (`custom_print_notes` berformat 'Metode: ...') agar data teknik produksi tidak banyak yang NULL.
-    - Tetap mempertahankan `raw_order_id` dari header pesanan (`orders.id`) sehingga meskipun 1 pesanan
-      dipecah menjadi banyak baris ukuran (S/M/L/XL), modul `calculations.py` tetap menghitungnya
-      sebagai 1 pesanan unik (`nunique('order_id')`).
+    Mendukung dua bentuk struktur JSON untuk fleksibilitas evolusi endpoint backend:
+    1. Struktur bersarang / nested (`GET /api/orders`): 1 objek pesanan memiliki array `items[]`.
+       Setiap elemen `items` di-flatten menjadi baris tersendiri dengan mewarisi metadata header
+       (`order_id`, `order_code`, `order_date`, `status`).
+    2. Struktur datar / flat (misal endpoint laporan item): 1 objek JSON sudah mewakili 1 baris item.
     """
     records = _unwrap_api_records(payload)
     if not records:
@@ -344,6 +411,7 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
     for rec in records:
         is_nested_order = isinstance(rec.get("items"), list) or "dbId" in rec or "rawOrderDate" in rec
         if is_nested_order:
+            # Resolusi alias nama field lintas versi skema API backend.
             raw_oid = rec.get("dbId") if rec.get("dbId") is not None else rec.get("order_id")
             order_code = (
                 _clean_text(rec.get("id"))
@@ -351,6 +419,7 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
                 or _clean_text(rec.get("order_code"))
                 or (_clean_text(raw_oid))
             )
+            # Abaikan record korup yang sama sekali tidak memiliki pengenal pesanan.
             if not order_code:
                 continue
 
@@ -368,6 +437,7 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
                         or _clean_text(it.get("product_name"))
                         or _clean_text(it.get("product"))
                     )
+                    # Prioritaskan kolom teknik eksplisit, lalu ekstraksi teks catatan, lalu custom_method.
                     teknik = (
                         _clean_text(it.get("teknik"))
                         or _extract_saved_method(it.get("custom_print_notes"))
@@ -389,6 +459,9 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
                         }
                     )
             else:
+                # Fallback untuk pesanan header-only (array `items` kosong): tetap buat 1 baris
+                # representasi dengan kategori None (akan diimputasi ke 'Tidak diketahui' di `clean()`)
+                # agar jumlah pesanan dan nilai subtotal omzet tidak hilang secara diam-diam.
                 subtotal = rec.get("subtotal")
                 fallback_total = subtotal if subtotal not in (None, 0, "0", "0.00") else rec.get("total", 0.0)
                 rows.append(
@@ -406,6 +479,7 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
                     }
                 )
         else:
+            # Cabang penanganan untuk payload API yang sudah berbentuk flat (level baris item).
             raw_oid = rec.get("order_id") if rec.get("order_id") is not None else rec.get("dbId")
             order_code = (
                 _clean_text(rec.get("order_code"))
@@ -441,6 +515,7 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
     if not rows:
         return _empty_order_items_df()
 
+    # Perakitan akhir DataFrame dengan koersi tipe data seragam dan pengurutan kronologis deterministik.
     raw_df = pd.DataFrame(rows)
     df = pd.DataFrame(
         {
@@ -460,7 +535,8 @@ def normalize_api_payload(payload: Any) -> pd.DataFrame:
 
 
 def _build_orders_url(base_url: str, endpoint: str = "") -> str:
-    """Bentuk URL endpoint pengambilan pesanan secara fleksibel dari konfigurasi `EXPRESS_URL`."""
+    """Rakit URL lengkap endpoint pesanan secara toleran terhadap variasi penulisan `EXPRESS_URL`
+    (baik ditulis hanya host `http://localhost:5000` maupun lengkap `.../api/orders`)."""
     base = (base_url or DEFAULT_EXPRESS_URL).strip().rstrip("/")
     ep = endpoint.strip()
     if ep:
@@ -474,7 +550,7 @@ def _build_orders_url(base_url: str, endpoint: str = "") -> str:
 
 
 def _build_login_url(base_url: str) -> str:
-    """Bentuk URL endpoint autentikasi JWT backend Express (`/api/auth/login`)."""
+    """Turunkan URL endpoint login (`/api/auth/login`) dari konfigurasi `base_url` yang diberikan."""
     base = (base_url or DEFAULT_EXPRESS_URL).strip().rstrip("/")
     for suffix in ("/api/orders", "/reports/order-items", "/api"):
         if base.lower().endswith(suffix):
@@ -484,7 +560,7 @@ def _build_login_url(base_url: str) -> str:
 
 
 def _login_for_token(base_url: str, identifier: str, password: str, timeout: int = 15) -> str:
-    """Ambil dan simpan (cache) token JWT secara otomatis bila endpoint API membutuhkan autentikasi."""
+    """Autentikasi ke backend untuk memperoleh Bearer JWT dan menyimpannya ke cache memori modul."""
     global _CACHED_LOGIN_TOKEN
     login_url = _build_login_url(base_url)
     resp = requests.post(
@@ -507,7 +583,17 @@ def load_from_api(
     end=None,
     timeout: int = 15,
 ) -> pd.DataFrame:
-    """Ambil data pesanan dari endpoint Express.js (GET /api/orders) dan ubah ke DataFrame standar."""
+    """Tarik data pesanan dari REST API backend dengan dukungan auto-login & pemulihan token kedaluwarsa.
+
+    Alur ketahanan koneksi:
+    1. Gunakan `EXPRESS_TOKEN` statis bila dikonfigurasi, atau reuse `_CACHED_LOGIN_TOKEN`.
+    2. Jika token belum tersedia namun kredensial (`EXPRESS_EMAIL` & `EXPRESS_PASSWORD`) diisi,
+       lakukan login otomatis terlebih dahulu.
+    3. Jika request mengembalikan `HTTP 401` karena token di cache sudah kedaluwarsa (expired),
+       invalidasi cache token dan lakukan satu kali percobaan ulang (single retry) dengan token baru.
+    4. Bungkus kegagalan jaringan (`ConnectionError`) dan autentikasi (`HTTPError`) dengan pesan
+       diagnostik yang jelas agar mudah ditelusuri saat troubleshooting.
+    """
     global _CACHED_LOGIN_TOKEN
 
     resolved_base = base_url if base_url is not None else os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
@@ -527,6 +613,7 @@ def load_from_api(
 
     try:
         resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        # Mekanisme self-healing saat token hasil login otomatis sudah melewati masa berlaku (TTL JWT habis).
         if resp.status_code == 401 and not explicit_token and identifier and password:
             _CACHED_LOGIN_TOKEN = ""
             auth_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
@@ -548,11 +635,13 @@ def load_from_api(
         raise
 
     df = normalize_api_payload(resp.json())
+    # Terapkan juga penyaringan tanggal di sisi klien sebagai pengaman apabila endpoint API
+    # mengembalikan seluruh histori tanpa memproses query string `start` dan `end`.
     return _filter_dates(df, start, end)
 
 
 def _filter_dates(df: pd.DataFrame, start=None, end=None) -> pd.DataFrame:
-    """Filter batas tanggal awal & akhir secara inklusif pada level sumber data."""
+    """Saring batas tanggal inklusif `[start, end]` pada level akuisisi data."""
     if df.empty:
         return df
     if start is not None:
@@ -563,8 +652,11 @@ def _filter_dates(df: pd.DataFrame, start=None, end=None) -> pd.DataFrame:
 
 
 def get_order_items(start=None, end=None) -> pd.DataFrame:
-    """Fungsi facade utama: ambil dataset pesanan dari REST API backend (`DATA_SOURCE=api`)
-    atau dari generator data simulasi (`USE_MOCK=true` / `DATA_SOURCE=mock`) dengan struktur kolom seragam."""
+    """Antarmuka utama pengambilan dataset pesanan (`COLUMNS`) bagi layer perhitungan & dashboard.
+
+    Menggunakan lazy import pada modul `.mock` agar kode pembangkit data simulasi tidak ikut
+    dimuat ke memori pada lingkungan produksi yang memakai `DATA_SOURCE=api`.
+    """
     if is_mock_mode():
         from .mock import generate_mock_order_items
 
