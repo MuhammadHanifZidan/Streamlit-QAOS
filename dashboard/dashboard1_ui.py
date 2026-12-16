@@ -20,6 +20,7 @@ Pembagian Peran di File Ini (Data Scientist vs Gen AI UI Redesign):
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import math
 import pandas as pd
@@ -34,26 +35,41 @@ from dashboard.dashboard2_ui import (
     fmt_rupiah_kpi,
 )
 
-# Palet kategori yang selaras penuh dengan tema Dashboard 2
-CATEGORY_PALETTE = [
-    "#312E81",  # Deep Indigo (#1)
-    "#0EA5E9",  # Sky Blue (#2)
-    "#10B981",  # Emerald (#3)
-    "#818CF8",  # Periwinkle (#4)
-    "#14B8A6",  # Teal (#5)
-    "#F59E0B",  # Amber (#6)
-    "#64748B",  # Slate (Lainnya)
+# Palet kategori selaras penuh dengan 4 Pilar Warna Tema KPI Dashboard & SmartOrder OMS
+# (1. Deep Indigo #312E81, 2. Sky Cyan #0EA5E9, 3. Emerald #10B981, 4. Amethyst Violet #8B5CF6,
+#  5. Golden Amber #F59E0B, 6. Orchid Rose #EC4899) — menjaga harmoni visual seluruh halaman
+# sekaligus mempertahankan jarak perseptual tinggi (CIELAB Delta-E >= 44,5 antar pasangan aktif).
+# Format PRODUCT_FAMILIES: (warna_donut, warna_treemap_gelap, warna_treemap_terang)
+PRODUCT_FAMILIES = [
+    ("#312E81", "#2D2A7A", "#4338CA"),  # 1. Brand Deep Indigo (Primary Theme)
+    ("#0EA5E9", "#0284C7", "#0EA5E9"),  # 2. Brand Sky Cyan (Secondary Theme / KPI Revenue)
+    ("#10B981", "#059669", "#10B981"),  # 3. Theme Emerald Green (KPI Quantity / Success)
+    ("#8B5CF6", "#6D28D9", "#8B5CF6"),  # 4. Theme Amethyst Violet (KPI AOV / Purple)
+    ("#F59E0B", "#D97706", "#F59E0B"),  # 5. Theme Warm Amber (Aksen hangat sekunder)
+    ("#EC4899", "#DB2777", "#EC4899"),  # 6. Theme Orchid Rose (Aksen rose)
+    ("#2563EB", "#1D4ED8", "#3B82F6"),  # 7. Theme Royal Blue (Cadangan #7)
+    ("#14B8A6", "#0D9488", "#14B8A6"),  # 8. Theme Mint Teal (Cadangan #8)
 ]
 
-# Pasangan warna (header/base, sub-tile border, text) per keluarga produk pada Treemap
-TREEMAP_FAMILIES = [
-    ("#312E81", "#4338CA", "#EEF2FF"),
-    ("#0284C7", "#0EA5E9", "#E0F2FE"),
-    ("#059669", "#10B981", "#ECFDF5"),
-    ("#6366F1", "#818CF8", "#EEF2FF"),
-    ("#0D9488", "#14B8A6", "#F0FDFA"),
-    ("#D97706", "#F59E0B", "#FFFBEB"),
+CATEGORY_PALETTE = [fam[0] for fam in PRODUCT_FAMILIES] + ["#64748B"]
+TREEMAP_FAMILIES = [(fam[1], fam[2], "#EEF2FF") for fam in PRODUCT_FAMILIES]
+
+# Palet Donut Chart "Jenis Teknik": 100% memakai token warna tema Dashboard & OMS,
+# diawali urutan aksen sekunder (Cerulean Sky -> Deep Indigo -> Mint Teal -> Violet -> Amber -> Rose,
+# CIELAB Delta-E >= 43,5) agar serasi tema sekaligus tidak tertukar dengan warna Produk di kiri.
+TEKNIK_PALETTE = [
+    "#0284C7",  # 1. Brand Cerulean Sky
+    "#312E81",  # 2. Brand Deep Indigo
+    "#14B8A6",  # 3. Theme Mint Teal
+    "#8B5CF6",  # 4. Theme Amethyst Violet
+    "#F59E0B",  # 5. Theme Warm Amber
+    "#EC4899",  # 6. Theme Orchid Rose
+    "#2563EB",  # 7. Theme Royal Blue
+    "#10B981",  # 8. Theme Emerald
 ]
+
+OTHER_SLICE_COLOR = "#64748B"    # Slate netral khusus gabungan 'Lainnya'
+UNKNOWN_SLICE_COLOR = "#CBD5E1"  # Abu-abu netral khusus data kosong 'Tidak diketahui'
 
 
 # ---------- Fungsi Helper Formatting & Geometri Visual (pendukung rendering chart SVG) ----------
@@ -100,6 +116,24 @@ def _fmt_y_juta(val: float) -> str:
     if abs(val - round(val)) < 1e-6:
         return f"{int(round(val))} jt"
     return f"{val:.1f}".replace(".", ",") + " jt"
+
+
+def _svg_text_width(text: str, font_size: float) -> float:
+    """Estimasi lebar render teks proporsional (Plus Jakarta Sans 700) dalam koordinat SVG
+    agar padding kiri & kanan pill/badge benar-benar simetris."""
+    em = 0.0
+    for ch in text:
+        if ch in " .,:;'!|ilI":
+            em += 0.285
+        elif ch in "jtrf-/()1":
+            em += 0.396
+        elif ch in "mwMW%★":
+            em += 0.85
+        elif ch.isupper() or ch == "+":
+            em += 0.67
+        else:
+            em += 0.568
+    return em * font_size
 
 
 def _monotone_bezier_path(pts: list[tuple[float, float]]) -> str:
@@ -466,8 +500,9 @@ def _build_full_trend_svg(points: list[dict]) -> str:
 
     Alasan Pemilihan Chart (Data Scientist):
     - Line/Area Chart adalah standar terbaik untuk data deret waktu kontinu (bulanan) guna melihat arah
-      pertumbuhan dan pola musiman. Ditambahkan garis putus-putus Rata-rata Bulanan sebagai baseline
-      serta badge penanda bulan Puncak agar anomali positif langsung terlihat jelas.
+      pertumbuhan dan pola musiman. Garis putus-putus Rata-rata Bulanan ditempatkan di belakang garis
+      tren utama (agar tidak menimpa data primer) dengan badge nilai di luar area plot, serta tooltip
+      revenue yang hanya muncul saat titik bulan di-hover.
     """
     vw, vh = 640, 255
     pad_l, pad_r, pad_t, pad_b = 48, 24, 38, 34
@@ -510,37 +545,49 @@ def _build_full_trend_svg(points: list[dict]) -> str:
         f'<line x1="8" y1="{plot_b + 8:.2f}" x2="{plot_r:.2f}" y2="{plot_b + 8:.2f}" stroke="#EEF2F7" stroke-width="1" />'
     )
 
-    # Garis rata-rata bulanan
-    avg_svg = ""
-    if n >= 2 and sum(raw_vals) > 0:
-        avg_val = sum(raw_vals) / n
-        avg_y = y_of(avg_val / 1e6)
-        avg_lbl = html.escape(f"Rata-rata: {fmt_rupiah_inline(avg_val)}")
-        tw = len(avg_lbl) * 5.8 + 14
-        ty = max(plot_t - 6, avg_y - 19)
-        avg_svg = (
-            f'<line x1="{plot_l:.2f}" y1="{avg_y:.2f}" x2="{plot_r:.2f}" y2="{avg_y:.2f}" '
-            f'stroke="#6366F1" stroke-width="1.3" stroke-dasharray="5 4" stroke-opacity="0.55" />'
-            f'<rect x="{plot_l + 6:.2f}" y="{ty:.2f}" width="{tw:.2f}" height="16" rx="4" '
-            f'fill="#EEF2FF" stroke="#C7D2FE" stroke-width="0.8" opacity="0.95" />'
-            f'<text x="{plot_l + 6 + tw / 2:.2f}" y="{ty + 11.2:.2f}" text-anchor="middle" '
-            f'fill="#3730A3" font-size="9.8" font-weight="700">{avg_lbl}</text>'
-        )
-
     if n >= 2:
         line_d = _monotone_bezier_path(coords)
         area_d = f"{line_d} L {xs[-1]:.2f},{plot_b:.2f} L {xs[0]:.2f},{plot_b:.2f} Z"
         sw_line = "2.5" if n > 30 else "3.0"
+        area_svg = f'<path d="{area_d}" fill="url(#d1AreaGrad)" />'
         curve_svg = (
-            f'<path d="{area_d}" fill="url(#d1AreaGrad)" />'
+            f'<g class="d1-curve-layer">'
             f'<path d="{line_d}" fill="none" stroke="url(#d1LineGrad)" '
             f'stroke-width="{sw_line}" stroke-linecap="round" stroke-linejoin="round" />'
+            f'</g>'
         )
     else:
         cx, cy = coords[0]
+        area_svg = ""
         curve_svg = (
+            f'<g class="d1-curve-layer">'
             f'<line x1="{plot_l:.2f}" y1="{cy:.2f}" x2="{plot_r:.2f}" y2="{cy:.2f}" '
             f'stroke="#38BDF8" stroke-width="2" stroke-dasharray="5 5" opacity="0.55" />'
+            f'</g>'
+        )
+
+    # Garis rata-rata bulanan: berada DI BELAKANG garis tren & titik data (agar tidak menimpa garis tren),
+    # tetapi di atas gradasi area tipis dengan warna kontras serta badge informasi di luar area plot.
+    avg_svg = ""
+    if n >= 2 and sum(raw_vals) > 0:
+        avg_val = sum(raw_vals) / n
+        avg_y = y_of(avg_val / 1e6)
+        avg_lbl_raw = f"Rata-rata: {fmt_rupiah_inline(avg_val)}"
+        avg_lbl = html.escape(avg_lbl_raw)
+        leg_w = 28.0 + _svg_text_width(avg_lbl_raw, 9.8) + 8.0
+        leg_x = max(plot_l, plot_r - leg_w)
+        leg_y = 5.0
+        avg_svg = (
+            f'<g class="d1-avg-layer" pointer-events="none">'
+            f'<line x1="{plot_l:.2f}" y1="{avg_y:.2f}" x2="{plot_r:.2f}" y2="{avg_y:.2f}" '
+            f'stroke="#D97706" stroke-width="1.5" stroke-dasharray="6 4" stroke-opacity="0.85" stroke-linecap="round" />'
+            f'<rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="18" rx="5" '
+            f'fill="#FFFBEB" stroke="#FCD34D" stroke-width="0.95" />'
+            f'<line x1="{leg_x + 8:.2f}" y1="{leg_y + 9:.2f}" x2="{leg_x + 23:.2f}" y2="{leg_y + 9:.2f}" '
+            f'stroke="#D97706" stroke-width="1.8" stroke-dasharray="4 2.5" stroke-linecap="round" />'
+            f'<text x="{leg_x + 28:.2f}" y="{leg_y + 12.4:.2f}" fill="#92400E" font-size="9.8" font-weight="700">'
+            f'{avg_lbl}</text>'
+            f'</g>'
         )
 
     peak_idx = max(range(n), key=lambda i: raw_vals[i]) if max_juta > 0 else -1
@@ -550,7 +597,8 @@ def _build_full_trend_svg(points: list[dict]) -> str:
     dense_mode = n > 20
 
     x_labels = []
-    markers = []
+    static_dots = []
+    hover_markers = []
     hit_w = (plot_w / max(n - 1, 1)) if n > 1 else 44.0
 
     for i, p in enumerate(points):
@@ -567,56 +615,48 @@ def _build_full_trend_svg(points: list[dict]) -> str:
                 f'fill="{l_fill}" font-size="10.8" font-weight="{l_w}">{x_txt}</text>'
             )
 
-        p_lbl = html.escape(_period_short_label(p["period"], include_year=True))
+        p_lbl_raw = _period_short_label(p["period"], include_year=True)
+        p_lbl = html.escape(p_lbl_raw)
         mom_sfx = ""
-        if i > 0 and raw_vals[i - 1] > 0 and not is_last:
+        if i > 0 and raw_vals[i - 1] > 0:
             mom = (raw_vals[i] - raw_vals[i - 1]) / raw_vals[i - 1] * 100.0
             mom_sfx = f" ({fmt_pct(mom, with_plus=True)})"
 
-        star = "★ " if (is_peak and is_last) else ""
-        val_txt = html.escape(fmt_rupiah_inline(raw_vals[i]) + mom_sfx)
-        pill_w = max(116, (len(star) + len(p_lbl) + 2 + len(val_txt)) * 6.4 + 20)
+        star = "★ " if is_peak else ""
+        val_raw = fmt_rupiah_inline(raw_vals[i]) + mom_sfx
+        val_txt = html.escape(val_raw)
+        pill_w = max(116, (len(star) + len(p_lbl_raw) + 2 + len(val_raw)) * 6.4 + 20)
         pill_h = 27
         pill_x = min(max(cx - pill_w / 2, 10), vw - pill_w - 10)
         pill_y = cy - pill_h - 13
         if pill_y < 3:
             pill_y = min(cy + 14, plot_b - pill_h - 4)
 
-        peak_tag = ""
-        if is_peak and not is_last:
-            pk_txt = f"★ Puncak ({p_lbl}): {html.escape(fmt_rupiah_inline(raw_vals[i]))}"
-            pw = len(pk_txt) * 5.7 + 16
-            px_pos = min(max(cx - pw / 2, 10), vw - pw - 10)
-            py_pos = max(3, cy - 32)
-            peak_tag = (
-                f'<g class="d1-peak-static">'
-                f'<rect x="{px_pos:.2f}" y="{py_pos:.2f}" width="{pw:.2f}" height="20" rx="6" '
-                f'fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1" />'
-                f'<text x="{px_pos + pw / 2:.2f}" y="{py_pos + 13.5:.2f}" text-anchor="middle" '
-                f'fill="#047857" font-size="9.8" font-weight="700">{pk_txt}</text>'
-                f'</g>'
-            )
-
         stroke_col = "#312E81" if is_last else ("#059669" if is_peak else "#2563EB")
         show_dot = (not dense_mode) or is_last or is_peak or i == 0
-        dot_cls = "d1-pt-dot" if show_dot else "d1-pt-dot d1-pt-dot-hoveronly"
         r_dot = "6.0" if is_last else ("5.4" if is_peak else "4.2")
         sw_dot = "3.0" if (is_last or is_peak) else "2.4"
-        callout_cls = "d1-pt-callout d1-pt-callout-default" if is_last else "d1-pt-callout"
         halo = (
             f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="11" fill="#312E81" fill-opacity="0.09" />'
             if is_last
             else (f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="10" fill="#10B981" fill-opacity="0.14" />' if is_peak else "")
         )
+        if show_dot:
+            static_dots.append(
+                f'{halo}'
+                f'<circle class="d1-pt-dot" cx="{cx:.2f}" cy="{cy:.2f}" r="{r_dot}" '
+                f'fill="#FFFFFF" stroke="{stroke_col}" stroke-width="{sw_dot}" />'
+            )
 
-        markers.append(
+        hover_markers.append(
             f'<g class="d1-pt-group">'
-            f'{halo}{peak_tag}'
             f'<line class="d1-hover-guide" x1="{cx:.2f}" y1="{plot_t:.2f}" x2="{cx:.2f}" y2="{plot_b:.2f}" '
             f'stroke="#94A3B8" stroke-width="1" stroke-dasharray="3 3" opacity="0" />'
-            f'<circle class="{dot_cls}" cx="{cx:.2f}" cy="{cy:.2f}" r="{r_dot}" '
+            f'<circle class="d1-pt-hover-ring" cx="{cx:.2f}" cy="{cy:.2f}" r="9.5" '
+            f'fill="{stroke_col}" fill-opacity="0" />'
+            f'<circle class="d1-pt-dot d1-pt-dot-hoveronly" cx="{cx:.2f}" cy="{cy:.2f}" r="{r_dot}" '
             f'fill="#FFFFFF" stroke="{stroke_col}" stroke-width="{sw_dot}" />'
-            f'<g class="{callout_cls}" filter="url(#d1Shadow)">'
+            f'<g class="d1-pt-callout" filter="url(#d1Shadow)">'
             f'<rect x="{pill_x:.2f}" y="{pill_y:.2f}" width="{pill_w:.2f}" height="{pill_h}" rx="8" fill="#1E293B" />'
             f'<text x="{pill_x + pill_w / 2:.2f}" y="{pill_y + 17.5:.2f}" text-anchor="middle" font-size="11.2">'
             f'<tspan fill="#38BDF8" font-weight="600">{star}{p_lbl}:</tspan> '
@@ -646,10 +686,12 @@ def _build_full_trend_svg(points: list[dict]) -> str:
         </filter>
       </defs>
       {''.join(grid_parts)}
+      {area_svg}
       {avg_svg}
       {curve_svg}
+      <g class="d1-dots-layer" pointer-events="none">{''.join(static_dots)}</g>
       {''.join(x_labels)}
-      {''.join(markers)}
+      <g class="d1-hover-layer">{''.join(hover_markers)}</g>
     </svg>
     """
 
@@ -662,7 +704,7 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
       berjalan diberi warna berbeda & tanda bintang (`*`) agar adil saat dibandingkan dengan tahun penuh.
     """
     vw, vh = 420, 255
-    pad_l, pad_r, pad_t, pad_b = 40, 18, 36, 34
+    pad_l, pad_r, pad_t, pad_b = 40, 18, 38, 34
     plot_l, plot_r = pad_l, vw - pad_r
     plot_t, plot_b = pad_t, vh - pad_b
     plot_w, plot_h = plot_r - plot_l, plot_b - plot_t
@@ -676,7 +718,7 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
 
     vals = [int(x["value"]) for x in yearly]
     max_v = max(vals) if vals else 0
-    step = max(1, int(_nice_step_4(max_v))) if max_v > 0 else 1
+    step = max(1, math.ceil(_nice_step_4(max_v))) if max_v > 0 else 1
     y_max = step * 4.0
 
     def y_of(v: float) -> float:
@@ -697,15 +739,20 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
         avg_v = sum(vals) / len(vals)
         ay = y_of(avg_v)
         atxt = f"Rata-rata: {fmt_angka(avg_v)}/thn"
-        tw = len(atxt) * 5.6 + 12
-        ty = max(plot_t - 6, ay - 18)
+        leg_w = 26.0 + _svg_text_width(atxt, 9.5) + 7.5
+        leg_x = max(plot_l, plot_r - leg_w)
+        leg_y = 5.0
         avg_svg = (
+            f'<g class="d1-avg-layer" pointer-events="none">'
             f'<line x1="{plot_l:.2f}" y1="{ay:.2f}" x2="{plot_r:.2f}" y2="{ay:.2f}" '
-            f'stroke="#6366F1" stroke-width="1.2" stroke-dasharray="5 4" stroke-opacity="0.55" />'
-            f'<rect x="{plot_l + 4:.2f}" y="{ty:.2f}" width="{tw:.2f}" height="16" rx="4" '
-            f'fill="#EEF2FF" stroke="#C7D2FE" stroke-width="0.8" />'
-            f'<text x="{plot_l + 4 + tw / 2:.2f}" y="{ty + 11.2:.2f}" text-anchor="middle" '
-            f'fill="#3730A3" font-size="9.5" font-weight="700">{html.escape(atxt)}</text>'
+            f'stroke="#D97706" stroke-width="1.45" stroke-dasharray="6 4" stroke-opacity="0.85" stroke-linecap="round" />'
+            f'<rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="18" rx="5" '
+            f'fill="#FFFBEB" stroke="#FCD34D" stroke-width="0.95" />'
+            f'<line x1="{leg_x + 7.5:.2f}" y1="{leg_y + 9:.2f}" x2="{leg_x + 21.5:.2f}" y2="{leg_y + 9:.2f}" '
+            f'stroke="#D97706" stroke-width="1.7" stroke-dasharray="4 2.5" stroke-linecap="round" />'
+            f'<text x="{leg_x + 26:.2f}" y="{leg_y + 12.3:.2f}" fill="#92400E" font-size="9.5" font-weight="700">'
+            f'{html.escape(atxt)}</text>'
+            f'</g>'
         )
 
     n = len(yearly)
@@ -713,7 +760,8 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
     bar_w = min(46.0, slot_w * 0.56)
     peak_i = max(range(n), key=lambda i: vals[i]) if max_v > 0 else -1
 
-    bars = []
+    bars_visual = []
+    bars_hover = []
     for i, item in enumerate(yearly):
         yr_str = str(item["period"])
         cnt = vals[i]
@@ -749,22 +797,27 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
         pill_h = 27
         pill_x = min(max(cx - pill_w / 2, 6), vw - pill_w - 6)
         pill_y = max(3, by_adj - pill_h - 8)
-        callout_cls = "d1-pt-callout d1-pt-callout-default" if is_peak else "d1-pt-callout"
 
+        top_fill = "#312E81" if is_peak else "#475569"
         top_num = (
-            f'<text x="{cx:.2f}" y="{max(14.0, by_adj - 5):.2f}" text-anchor="middle" '
-            f'fill="#475569" font-size="10.2" font-weight="700">{html.escape(fmt_angka(cnt))}</text>'
-            if (cnt > 0 and not is_peak) else ""
+            f'<text x="{cx:.2f}" y="{max(28.0, by_adj - 5):.2f}" text-anchor="middle" '
+            f'fill="{top_fill}" font-size="10.2" font-weight="700">{html.escape(fmt_angka(cnt))}</text>'
+            if cnt > 0 else ""
         )
 
-        bars.append(
-            f'<g class="d1-pt-group">'
+        bars_visual.append(
             f'<rect x="{bx:.2f}" y="{by_adj:.2f}" width="{bar_w:.2f}" height="{bh:.2f}" '
             f'rx="7" fill="{fill}" class="d1-yr-bar" />'
             f'{top_num}'
             f'<text x="{cx:.2f}" y="{vh - 8:.2f}" text-anchor="middle" '
             f'fill="{l_fill}" font-size="11" font-weight="{l_w}">{html.escape(x_disp)}</text>'
-            f'<g class="{callout_cls}" filter="url(#d1YrShadow)">'
+        )
+
+        bars_hover.append(
+            f'<g class="d1-pt-group">'
+            f'<rect x="{bx:.2f}" y="{by_adj:.2f}" width="{bar_w:.2f}" height="{bh:.2f}" '
+            f'rx="7" fill="#FFFFFF" class="d1-yr-bar-hover" />'
+            f'<g class="d1-pt-callout" filter="url(#d1YrShadow)">'
             f'<rect x="{pill_x:.2f}" y="{pill_y:.2f}" width="{pill_w:.2f}" height="{pill_h}" rx="8" fill="#1E293B" />'
             f'<text x="{pill_x + pill_w / 2:.2f}" y="{pill_y + 17.5:.2f}" text-anchor="middle" font-size="10.8">'
             f'<tspan fill="#38BDF8" font-weight="600">{star}{html.escape(yr_str)}:</tspan> '
@@ -797,80 +850,167 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
       </defs>
       {''.join(grid_parts)}
       {avg_svg}
-      {''.join(bars)}
+      <g class="d1-bars-layer">{''.join(bars_visual)}</g>
+      <g class="d1-hover-layer">{''.join(bars_hover)}</g>
     </svg>
     """
 
 
-def _build_share_donut_html(rows: list[dict], unit_label: str, center_sub: str) -> str:
+def _resolve_slice_color(
+    label: str,
+    active_rank: int,
+    palette: list[str],
+    color_map: dict[str, str] | None = None,
+) -> str:
+    """Pilih warna kategori yang konsisten & tidak ambigu; pisahkan warna netral untuk Lainnya/Tidak diketahui."""
+    if label == "Lainnya":
+        return OTHER_SLICE_COLOR
+    if label == "Tidak diketahui":
+        return UNKNOWN_SLICE_COLOR
+    if color_map and label in color_map:
+        return color_map[label]
+    return palette[active_rank % len(palette)]
+
+
+def _build_share_donut_html(
+    rows: list[dict],
+    unit_label: str,
+    center_sub: str,
+    palette: list[str] | None = None,
+    color_map: dict[str, str] | None = None,
+) -> str:
     """Visualisasi 3 & 5 — Donut Chart + Tabel Proporsi Rapat (rendering SVG/HTML dibantu Gen AI).
 
-    Alasan Pemilihan Chart (Data Scientist):
+    Alasan Pemilihan Chart & Desain Warna (Data Scientist):
     - Digunakan untuk menampilkan komposisi part-to-whole (Produk berdasarkan Pcs & Teknik berdasarkan
-      Pesanan). Dipilih Donut Chart (bukan Pie biasa) agar bagian tengahnya dapat menampilkan angka
-      Total Agregat, dilengkapi daftar nilai & persentase eksplisit di bawahnya karena mata manusia
-      kurang presisi jika hanya membandingkan sudut lingkaran tanpa label angka.
+      Pesanan). Dipilih Donut Chart dengan palet kualitatif kontras tinggi (selang-seling dingin-hangat),
+      garis pemisah putih adaptif antar-irisan (agar irisan tipis tidak hilang/tertutup), serta
+      sinkronisasi sorotan hover irisan <-> baris legend agar pembaca tidak pernah salah mengaitkan warna.
     """
-    total = sum(float(r["value"]) for r in rows)
-    if not rows or total <= 0:
+    valid_rows = [r for r in rows if float(r["value"]) > 0]
+    total = sum(float(r["value"]) for r in valid_rows)
+    if not valid_rows or total <= 0:
         return '<div class="d1-empty">Belum ada data pada filter ini.</div>'
 
-    r_rad = 66.0
-    circ = 2.0 * math.pi * r_rad
-    circles = [f'<circle cx="100" cy="100" r="{r_rad}" fill="none" stroke="#F1F5F9" stroke-width="24" />']
+    pal = palette if palette else [fam[0] for fam in PRODUCT_FAMILIES]
+    r_in, r_out, r_mid = 54.0, 78.0, 66.0
+    circ_mid = 2.0 * math.pi * r_mid
 
-    accum = 0.0
-    legend_rows = []
-    for idx, item in enumerate(rows):
+    # Hitung warna, persentase, dan sudut setiap irisan terlebih dahulu
+    prepared = []
+    active_rank = 0
+    for idx, item in enumerate(valid_rows):
         val = float(item["value"])
-        if val <= 0:
-            continue
         lbl = str(item["label"])
-        color = "#94A3B8" if lbl == "Lainnya" else CATEGORY_PALETTE[idx % (len(CATEGORY_PALETTE) - 1)]
+        color = _resolve_slice_color(lbl, active_rank, pal, color_map=color_map)
+        if lbl not in ("Lainnya", "Tidak diketahui"):
+            active_rank += 1
         pct = val / total * 100.0
-        seg_len = (val / total) * circ
-        tip = html.escape(f"{lbl}: {fmt_angka(val)} {unit_label} ({pct:.1f}%)".replace(".", ","))
-        circles.append(
-            f'<circle class="d1-donut-seg" cx="100" cy="100" r="{r_rad}" fill="none" '
-            f'stroke="{color}" stroke-width="24" '
-            f'stroke-dasharray="{seg_len:.3f} {max(0.0, circ - seg_len):.3f}" '
-            f'stroke-dashoffset="{-accum:.3f}" transform="rotate(-90 100 100)">'
-            f'<title>{tip}</title>'
-            f'</circle>'
-        )
-        accum += seg_len
+        prepared.append((idx, lbl, val, pct, color))
 
-        dom_cls = " d1-share-row-top" if idx == 0 else ""
-        top_tag = '<span class="d1-mini-rank">#1</span>' if idx == 0 else ""
+    slices_svg = [
+        '<circle cx="100" cy="100" r="83.5" fill="none" stroke="#F1F5F9" stroke-width="1.2" />',
+        '<circle cx="100" cy="100" r="46.5" fill="#F8FAFC" stroke="#EEF2F7" stroke-width="1" />',
+        f'<circle cx="100" cy="100" r="{r_mid}" fill="none" stroke="#F1F5F9" stroke-width="24" />',
+    ]
+    separators_svg = []
+    center_hover_items = []
+    legend_rows = []
+
+    n_seg = len(prepared)
+    accum_val = 0.0
+    boundary_angles: list[tuple[float, float]] = []
+
+    for seg_i, (idx, lbl, val, pct, color) in enumerate(prepared):
+        pct_disp = fmt_product_pct(pct)
+        tip = html.escape(f"{lbl}: {fmt_angka(val)} {unit_label} ({pct:.1f}%)".replace(".", ","))
+
+        if n_seg == 1:
+            slices_svg.append(
+                f'<circle class="d1-donut-seg" data-seg="{seg_i}" cx="100" cy="100" r="{r_mid}" '
+                f'fill="none" stroke="{color}" stroke-width="24">'
+                f'<title>{tip}</title>'
+                f'</circle>'
+            )
+        else:
+            a0 = -math.pi / 2.0 + 2.0 * math.pi * (accum_val / total)
+            a1 = -math.pi / 2.0 + 2.0 * math.pi * ((accum_val + val) / total)
+            prev_val = prepared[seg_i - 1][2]
+            min_arc = min(prev_val, val) / total * circ_mid
+            boundary_angles.append((a0, min_arc))
+
+            x0_out, y0_out = 100.0 + r_out * math.cos(a0), 100.0 + r_out * math.sin(a0)
+            x1_out, y1_out = 100.0 + r_out * math.cos(a1), 100.0 + r_out * math.sin(a1)
+            x1_in, y1_in = 100.0 + r_in * math.cos(a1), 100.0 + r_in * math.sin(a1)
+            x0_in, y0_in = 100.0 + r_in * math.cos(a0), 100.0 + r_in * math.sin(a0)
+            large_arc = 1 if (a1 - a0) > math.pi else 0
+            path_d = (
+                f"M {x0_out:.3f},{y0_out:.3f} "
+                f"A {r_out:.1f} {r_out:.1f} 0 {large_arc} 1 {x1_out:.3f},{y1_out:.3f} "
+                f"L {x1_in:.3f},{y1_in:.3f} "
+                f"A {r_in:.1f} {r_in:.1f} 0 {large_arc} 0 {x0_in:.3f},{y0_in:.3f} Z"
+            )
+            slices_svg.append(
+                f'<path class="d1-donut-seg" data-seg="{seg_i}" d="{path_d}" fill="{color}">'
+                f'<title>{tip}</title>'
+                f'</path>'
+            )
+        accum_val += val
+
+        short_lbl = lbl if len(lbl) <= 13 else (lbl[:12] + "…")
+        text_col = "#475569" if color == UNKNOWN_SLICE_COLOR else color
+        center_hover_items.append(
+            f'<div class="d1-donut-center-item" data-seg="{seg_i}">'
+            f'  <div class="d1-donut-hover-pct" style="color:{text_col};">{html.escape(pct_disp)}</div>'
+            f'  <div class="d1-donut-hover-name">{html.escape(short_lbl)}</div>'
+            f'  <div class="d1-donut-hover-val">{html.escape(fmt_angka(val))} {html.escape(unit_label)}</div>'
+            f'</div>'
+        )
+
+        dom_cls = " d1-share-row-top" if seg_i == 0 else ""
+        top_tag = '<span class="d1-mini-rank">#1</span>' if seg_i == 0 else ""
         legend_rows.append(
-            f'<div class="d1-share-row{dom_cls}" title="{tip}">'
+            f'<div class="d1-share-row{dom_cls}" data-seg="{seg_i}" title="{tip}">'
             f'  <span class="d1-share-left">'
             f'    <span class="d1-dot" style="background:{color};"></span>'
             f'    <span class="d1-share-name">{html.escape(lbl)}</span>'
             f'    {top_tag}'
             f'  </span>'
             f'  <span class="d1-share-right">'
-            f'    <span class="d1-share-val">{html.escape(fmt_angka(val))}</span>'
-            f'    <span class="d1-share-pct">{html.escape(fmt_product_pct(pct))}</span>'
+            f'    <span class="d1-share-val">{html.escape(fmt_angka(val))} <span class="d1-share-unit">{html.escape(unit_label)}</span></span>'
+            f'    <span class="d1-share-pct">{html.escape(pct_disp)}</span>'
             f'  </span>'
             f'</div>'
         )
 
-    top_pct = float(rows[0]["value"]) / total * 100.0
-    top_short = str(rows[0]["label"])
-    if len(top_short) > 11:
-        top_short = top_short[:10] + "…"
+    # Garis pemisah putih adaptif antar-irisan: tegas memisahkan warna bersebelahan tanpa menelan irisan kecil
+    for ang, min_arc in boundary_angles:
+        sep_w = min(2.0, max(0.45, min_arc * 0.32))
+        x_in, y_in = 100.0 + (r_in - 0.6) * math.cos(ang), 100.0 + (r_in - 0.6) * math.sin(ang)
+        x_out, y_out = 100.0 + (r_out + 0.6) * math.cos(ang), 100.0 + (r_out + 0.6) * math.sin(ang)
+        separators_svg.append(
+            f'<line class="d1-donut-sep" x1="{x_in:.3f}" y1="{y_in:.3f}" '
+            f'x2="{x_out:.3f}" y2="{y_out:.3f}" stroke="#FFFFFF" stroke-width="{sep_w:.2f}" '
+            f'pointer-events="none" />'
+        )
+
+    top_pct = prepared[0][3]
+    top_col = "#475569" if prepared[0][4] == UNKNOWN_SLICE_COLOR else prepared[0][4]
 
     return f"""
     <div class="d1-donut-cluster">
       <div class="d1-donut-wrap">
         <svg viewBox="0 0 200 200" class="d1-donut-svg" role="img">
-          {''.join(circles)}
+          {''.join(slices_svg)}
+          {''.join(separators_svg)}
         </svg>
         <div class="d1-donut-center">
-          <div class="d1-donut-num">{html.escape(fmt_angka(total))}</div>
-          <div class="d1-donut-lbl">{html.escape(center_sub)}</div>
-          <div class="d1-donut-top-pill">#1: {top_pct:.0f}%</div>
+          <div class="d1-donut-center-default">
+            <div class="d1-donut-num">{html.escape(fmt_angka(total))}</div>
+            <div class="d1-donut-lbl">{html.escape(center_sub)}</div>
+            <div class="d1-donut-top-pill" style="color:{top_col};border-color:{top_col}33;background:{top_col}12;">#1: {top_pct:.0f}%</div>
+          </div>
+          {''.join(center_hover_items)}
         </div>
       </div>
       <div class="d1-share-list">
@@ -880,20 +1020,51 @@ def _build_share_donut_html(rows: list[dict], unit_label: str, center_sub: str) 
     """
 
 
-def _build_treemap_html(tm_rows: list[dict]) -> str:
-    """Visualisasi 4 — Treemap Hierarki Produk -> Material (rendering HTML/CSS dibantu Gen AI).
+def _lerp_hex(c1: str, c2: str, t: float) -> str:
+    """Interpolasi warna HEX solid (100% opaque, tanpa CSS opacity) agar kontras teks putih tetap tajam."""
+    t = max(0.0, min(1.0, t))
+    r1, g1, b1 = int(c1[1:3], 16), int(c1[3:5], 16), int(c1[5:7], 16)
+    r2, g2, b2 = int(c2[1:3], 16), int(c2[3:5], 16), int(c2[5:7], 16)
+    return (
+        f"#{round(r1 + (r2 - r1) * t):02X}"
+        f"{round(g1 + (g2 - g1) * t):02X}"
+        f"{round(b1 + (b2 - b1) * t):02X}"
+    )
 
-    Alasan Pemilihan Chart (Data Scientist):
-    - Data memiliki struktur hierarki 2 tingkat (Jenis Produk dan Jenis Bahan/Material) dengan banyak
-      kombinasi. Jika memakai Stacked Bar atau Pie Chart akan sangat penuh dan sulit dibaca. Treemap
-      merepresentasikan kontribusi revenue lewat luas area kotak sekaligus mengelompokkan keluarga
-      produk menggunakan palet warna yang serumpun.
+
+def _tm_tip_pos_cls(gx_center: float, gy_top: float, gy_bot: float) -> str:
+    """Pilih kuadran posisi floating tooltip Treemap agar tidak pernah terpotong tepi kartu atau menutupi tile."""
+    h_cls = "d1-tm-tip-l" if gx_center < 34.0 else ("d1-tm-tip-r" if gx_center > 66.0 else "d1-tm-tip-c")
+    v_cls = "d1-tm-tip-up" if (gy_top >= 28.0 or gy_bot > 72.0) else "d1-tm-tip-dn"
+    return f"{h_cls} {v_cls}"
+
+
+def _tm_zpos_attr(zx_center: float, zy_top: float, zy_bot: float) -> str:
+    """Kode kuadran posisi tooltip saat kotak produk sedang dalam kondisi di-perbesar (zoom 100%)."""
+    h = "l" if zx_center < 34.0 else ("r" if zx_center > 66.0 else "c")
+    v = "up" if (zy_top >= 28.0 or zy_bot > 72.0) else "dn"
+    return f"{h}-{v}"
+
+
+def _build_treemap_html(
+    tm_rows: list[dict],
+    prod_family_map: dict[str, tuple[str, str, str]] | None = None,
+) -> str:
+    """Visualisasi 4 — Interactive Plotly-Style Animated Hierarchical Treemap Produk -> Material.
+
+    Alasan Pemilihan Chart & Animasi Interaktif (Data Scientist):
+    - Mengadopsi animasi *spatial morphing zoom* persis seperti Plotly Treemap:
+      1. Klik kotak Produk mana pun (atau chip produk di bawah) maka kotak Produk tersebut membesar
+         secara mulus (*smooth expand animation* dari posisi aslinya ke `100% × 100%` kanvas) sambil
+         memperlihatkan rincian seluruh bahan bakunya — sehingga kombinasi bahan kecil tidak pernah terlewat.
+      2. Klik kembali `Semua Produk` di pathbar atas, header produk, atau area kotak untuk mengecilkan
+         (*smooth collapse*) kembali ke tata letak penuh semua produk.
+      3. Teks & tooltip disusun ringkas dan tenang agar ramah bagi admin/owner UMKM tanpa memicu beban visual.
     """
-    total = sum(float(r["value"]) for r in tm_rows)
+    total = sum(float(r["value"]) for r in tm_rows if float(r["value"]) > 0)
     if not tm_rows or total <= 0:
         return '<div class="d1-empty">Belum ada data revenue produk &amp; material.</div>'
 
-    # Kelompokkan per produk, urutkan descending berdasarkan total revenue produk
     prod_groups: dict[str, list[dict]] = {}
     for r in tm_rows:
         if float(r["value"]) <= 0:
@@ -906,75 +1077,267 @@ def _build_treemap_html(tm_rows: list[dict]) -> str:
         reverse=True,
     )
 
+    sig_src = "|".join(f"{p}:{len(ms)}:{sum(float(x['value']) for x in ms):.1f}" for p, ms in ordered_prods)
+    uid = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:8]
+    root_id = f"d1-tm-{uid}-root"
+
     prod_weights = [(idx, sum(float(x["value"]) for x in mats)) for idx, (_, mats) in enumerate(ordered_prods)]
     outer_rects = _binary_treemap(prod_weights, 0.0, 0.0, 100.0, 100.0)
 
-    tiles_html = []
-    for p_idx, px_l, py_t, pw, ph in outer_rects:
-        p_name, mats = ordered_prods[p_idx]
+    def _family_for_prod(p_name: str, fallback_idx: int) -> tuple[str, str, str]:
+        if p_name == "Tidak diketahui":
+            return (UNKNOWN_SLICE_COLOR, "#64748B", "#94A3B8")
+        if p_name == "Lainnya":
+            return (OTHER_SLICE_COLOR, "#475569", "#64748B")
+        if prod_family_map and p_name in prod_family_map:
+            return prod_family_map[p_name]
+        return PRODUCT_FAMILIES[fallback_idx % len(PRODUCT_FAMILIES)]
+
+    radios_html = [
+        f'<input type="radio" name="d1_tm_{uid}" id="{root_id}" class="d1-tm-radio" checked />'
+    ]
+    active_pill_decl = (
+        "background: #EEF2FF; border-color: #4F46E5; color: #312E81; "
+        "box-shadow: 0 1px 3px rgba(79, 70, 229, 0.12);"
+    )
+    wrap_sel = f"#d1-tm-wrap-{uid}"
+    scoped_css = [
+        f"{wrap_sel}:has(#{root_id}:checked) .d1-tm-path-root {{ display: flex; }}",
+        f"{wrap_sel}:has(#{root_id}:checked) .d1-tm-leg-root {{ {active_pill_decl} }}",
+        f"{wrap_sel}:has(#{root_id}:checked) .d1-tm-leg-root b {{ color: #312E81; }}",
+        # Saat sedang drill-down (bukan root), sesuaikan posisi kuadran tooltip ke skala penuh 100%
+        f'{wrap_sel}:not(:has(#{root_id}:checked)) .d1-tm-tile[data-zpos^="l-"] > .d1-tm-tip {{ left: 0; right: auto; transform: translateY(0); }}',
+        f'{wrap_sel}:not(:has(#{root_id}:checked)) .d1-tm-tile[data-zpos^="r-"] > .d1-tm-tip {{ right: 0; left: auto; transform: translateY(0); }}',
+        f'{wrap_sel}:not(:has(#{root_id}:checked)) .d1-tm-tile[data-zpos^="c-"] > .d1-tm-tip {{ left: 50%; right: auto; transform: translateX(-50%); }}',
+        f'{wrap_sel}:not(:has(#{root_id}:checked)) .d1-tm-tile[data-zpos$="-up"] > .d1-tm-tip {{ bottom: calc(100% + 6px); top: auto; }}',
+        f'{wrap_sel}:not(:has(#{root_id}:checked)) .d1-tm-tile[data-zpos$="-dn"] > .d1-tm-tip {{ top: calc(100% + 6px); bottom: auto; }}',
+    ]
+
+    pathbars_html = [
+        f'<div class="d1-tm-path d1-tm-path-root">'
+        f'  <div class="d1-tm-crumbs">'
+        f'    <span class="d1-tm-crumb-cur">Semua Produk</span>'
+        f'    <span class="d1-tm-crumb-meta">· {html.escape(fmt_rupiah_inline(total))}</span>'
+        f'  </div>'
+        f'  <span class="d1-tm-hint">Klik kotak produk untuk perbesar rincian bahan</span>'
+        f'</div>'
+    ]
+
+    groups_html = []
+    fam_pills = [
+        f'<label for="{root_id}" class="d1-tm-leg-pill d1-tm-leg-root" title="Tampilkan seluruh produk">'
+        f'  <span class="d1-tm-all-swatch"></span>'
+        f'  <span>Semua <b>100%</b></span>'
+        f'</label>'
+    ]
+
+    rect_by_pidx = {p_idx: (px_l, py_t, pw, ph) for p_idx, px_l, py_t, pw, ph in outer_rects}
+
+    for p_idx, (p_name, mats) in enumerate(ordered_prods):
+        p_id = f"d1-tm-{uid}-p{p_idx}"
+        g_cls = f"d1-tm-g{p_idx}"
+        radios_html.append(
+            f'<input type="radio" name="d1_tm_{uid}" id="{p_id}" class="d1-tm-radio" />'
+        )
+        # Animasi spatial morphing ala Plotly: grup yang dipilih membesar mulus dari posisi aslinya ke 100% kanvas!
+        scoped_css.extend([
+            f"{wrap_sel}:has(#{p_id}:checked) .d1-tm-path-p{p_idx} {{ display: flex; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .d1-tm-leg-p{p_idx} {{ {active_pill_decl} }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .d1-tm-leg-p{p_idx} b {{ color: #312E81; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .d1-tm-group:not(.{g_cls}) {{ opacity: 0; pointer-events: none; transform: scale(0.96); z-index: 1; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} {{ left: 0% !important; top: 0% !important; width: 100% !important; height: 100% !important; z-index: 20; padding: 2px; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-group-hdr-compact {{ max-height: 28px; padding: 4px 9px; opacity: 1; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-group-hdr {{ padding: 4px 9px 5px 9px; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-gh-ov {{ display: none; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-gh-zm {{ display: inline-flex; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-group-hdr > .d1-tm-tip {{ display: none; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-hit-in {{ display: none; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-hit-out {{ display: block; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-ov-txt {{ display: none; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-zm-txt {{ display: flex; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-cta-in {{ display: none; }}",
+            f"{wrap_sel}:has(#{p_id}:checked) .{g_cls} .d1-tm-cta-out {{ display: block; }}",
+        ])
+
         mats_sorted = sorted(mats, key=lambda x: float(x["value"]), reverse=True)
-        base_col, light_col, _ = TREEMAP_FAMILIES[p_idx % len(TREEMAP_FAMILIES)]
+        p_sum = sum(float(x["value"]) for x in mats_sorted)
+        p_pct = p_sum / total * 100.0
+        p_pct_str = fmt_product_pct(p_pct)
+        donut_col, base_col, light_col = _family_for_prod(p_name, p_idx)
+        hdr_col = _lerp_hex(base_col, "#1E1B4B", 0.12)
+        n_mats = len(mats_sorted)
 
+        pathbars_html.append(
+            f'<div class="d1-tm-path d1-tm-path-p{p_idx}">'
+            f'  <div class="d1-tm-crumbs">'
+            f'    <label for="{root_id}" class="d1-tm-crumb-link">Semua Produk</label>'
+            f'    <span class="d1-tm-crumb-sep">/</span>'
+            f'    <span class="d1-tm-crumb-cur">'
+            f'      <span class="d1-dot" style="background:{donut_col};"></span>'
+            f'      {html.escape(p_name)}'
+            f'    </span>'
+            f'    <span class="d1-tm-crumb-meta">· {html.escape(fmt_rupiah_inline(p_sum))} ({html.escape(p_pct_str)} total)</span>'
+            f'  </div>'
+            f'  <label for="{root_id}" class="d1-tm-back-btn">← Kembali</label>'
+            f'</div>'
+        )
+
+        fam_pills.append(
+            f'<label for="{p_id}" class="d1-tm-leg-pill d1-tm-leg-p{p_idx}" '
+            f'title="Klik untuk memperbesar rincian bahan {html.escape(p_name)}">'
+            f'  <span class="d1-dot" style="background:{donut_col};"></span>'
+            f'  <span>{html.escape(p_name)} <b>{html.escape(p_pct_str)}</b></span>'
+            f'</label>'
+        )
+
+        px_l, py_t, pw, ph = rect_by_pidx[p_idx]
+        show_group_hdr = (pw >= 16.0) and (ph >= 18.0)
         sub_weights = [(m_i, float(m["value"])) for m_i, m in enumerate(mats_sorted)]
-        inner_rects = _binary_treemap(sub_weights, px_l, py_t, pw, ph)
+        inner_rects = _binary_treemap(sub_weights, 0.0, 0.0, 100.0, 100.0)
 
+        top_m_name = str(mats_sorted[0]["material"])
+        hdr_pos_cls = _tm_tip_pos_cls(px_l + pw * 0.5, py_t, py_t + 8.0)
+        hdr_compact_cls = "" if show_group_hdr else " d1-tm-group-hdr-compact"
+        group_hdr_html = (
+            f'<div class="d1-tm-group-hdr{hdr_compact_cls}">'
+            f'  <label for="{p_id}" class="d1-tm-hit-in"></label>'
+            f'  <label for="{root_id}" class="d1-tm-hit-out"></label>'
+            f'  <span class="d1-tm-gh-name">{html.escape(p_name)}</span>'
+            f'  <span class="d1-tm-gh-pct d1-tm-gh-ov">{html.escape(p_pct_str)}</span>'
+            f'  <span class="d1-tm-gh-pct d1-tm-gh-zm">{html.escape(fmt_rupiah_inline(p_sum))} · ← Kembali</span>'
+            f'  <span class="d1-tm-tip {hdr_pos_cls}">'
+            f'    <span class="d1-tm-tip-head">'
+            f'      <span class="d1-dot" style="background:{donut_col};"></span>'
+            f'      <span>{html.escape(p_name)} ({n_mats} jenis bahan)</span>'
+            f'    </span>'
+            f'    <span class="d1-tm-tip-row"><span>Total Omzet:</span><b>{html.escape(fmt_rupiah_inline(p_sum))}</b></span>'
+            f'    <span class="d1-tm-tip-row"><span>Porsi Total Revenue:</span><b>{html.escape(p_pct_str)}</b></span>'
+            f'    <span class="d1-tm-tip-row"><span>Bahan Utama:</span><b>{html.escape(top_m_name)}</b></span>'
+            f'    <span class="d1-tm-tip-cta d1-tm-cta-in">Klik untuk perbesar rincian bahan ↗</span>'
+            f'  </span>'
+            f'</div>'
+        )
+
+        tiles_html = []
+        eff_ph = max(2.0, ph - 7.0) if show_group_hdr else ph
         for m_i, rx, ry, rw, rh in inner_rects:
             m_row = mats_sorted[m_i]
             m_name = str(m_row["material"])
             val = float(m_row["value"])
-            pct = val / total * 100.0
-            area_pct = rw * rh
-            # Variasi kecerahan halus antar material di dalam keluarga produk yang sama
-            bg = base_col if m_i == 0 else light_col
-            opacity = max(0.76, 1.0 - m_i * 0.07)
+            pct_tot = val / total * 100.0
+            pct_in_prod = (val / p_sum * 100.0) if p_sum > 0 else 0.0
+            t_shade = 0.0 if n_mats <= 1 else (m_i / max(n_mats - 1, 1))
+            c_top = _lerp_hex(light_col, base_col, max(0.0, 0.35 - t_shade * 0.3))
+            c_bot = _lerp_hex(base_col, light_col, t_shade * 0.75)
+            bg_grad = f"linear-gradient(145deg, {c_top} 0%, {c_bot} 100%)"
 
-            rp_str = fmt_rupiah_kpi(val)
-            pct_str = fmt_product_pct(pct)
-            tip = html.escape(f"{p_name} → {m_name}: {fmt_rupiah_inline(val)} ({pct:.1f}%)".replace(".", ","))
+            rp_full = fmt_rupiah_inline(val)
+            rp_short = fmt_rupiah_kpi(val)
+            pct_tot_str = fmt_product_pct(pct_tot)
+            pct_prod_str = fmt_product_pct(pct_in_prod)
 
-            # Tampilkan teks bertingkat hanya bila ukuran blok mencukupi agar tetap bersih
-            if rw >= 18 and rh >= 22:
-                inner_txt = (
-                    f'<div class="d1-tm-prod">{html.escape(p_name)}</div>'
-                    f'<div class="d1-tm-mat">{html.escape(m_name)}</div>'
-                    f'<div class="d1-tm-val">{html.escape(rp_str)} · {html.escape(pct_str)}</div>'
-                )
-            elif rw >= 13 and rh >= 14:
-                inner_txt = (
-                    f'<div class="d1-tm-prod">{html.escape(p_name)}</div>'
-                    f'<div class="d1-tm-val">{html.escape(pct_str)}</div>'
-                )
-            elif area_pct >= 65:
-                inner_txt = f'<div class="d1-tm-val">{html.escape(pct_str)}</div>'
+            # Teks ringkas saat mode Overview (hanya muncul bila ruang benar-benar lega agar tidak pusing)
+            eff_w = pw * (rw / 100.0)
+            eff_h = eff_ph * (rh / 100.0)
+            if show_group_hdr:
+                if eff_w >= 14.0 and eff_h >= 14.0:
+                    ov_txt = (
+                        f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                        f'<div class="d1-tm-val">{html.escape(rp_short)} · {html.escape(pct_tot_str)}</div>'
+                    )
+                elif eff_w >= 9.5 and eff_h >= 11.5:
+                    ov_txt = (
+                        f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                        f'<div class="d1-tm-val">{html.escape(pct_tot_str)}</div>'
+                    )
+                elif eff_w >= 8.5 and eff_h >= 7.5:
+                    ov_txt = f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                elif eff_w >= 5.0 and eff_h >= 7.5:
+                    ov_txt = f'<div class="d1-tm-val">{html.escape(pct_tot_str)}</div>'
+                else:
+                    ov_txt = ""
             else:
-                inner_txt = ""
+                if eff_w >= 10.0 and eff_h >= 13.0:
+                    ov_txt = (
+                        f'<div class="d1-tm-prod">{html.escape(p_name)}</div>'
+                        f'<div class="d1-tm-val">{html.escape(pct_tot_str)}</div>'
+                    )
+                elif eff_w >= 5.0 and eff_h >= 7.5:
+                    ov_txt = f'<div class="d1-tm-val">{html.escape(pct_tot_str)}</div>'
+                else:
+                    ov_txt = ""
+
+            # Teks lengkap saat produk diperbesar 100% (muncul dengan animasi halus)
+            if rw >= 22.0 and rh >= 24.0:
+                zm_txt = (
+                    f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                    f'<div class="d1-tm-mat">{html.escape(rp_full)}</div>'
+                    f'<div class="d1-tm-val">{html.escape(pct_prod_str)} di {html.escape(p_name)} · {html.escape(pct_tot_str)} total</div>'
+                )
+            elif rw >= 13.0 and rh >= 15.0:
+                zm_txt = (
+                    f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                    f'<div class="d1-tm-val">{html.escape(rp_short)} · {html.escape(pct_prod_str)}</div>'
+                )
+            elif rw >= 8.0 and rh >= 10.0:
+                zm_txt = (
+                    f'<div class="d1-tm-prod">{html.escape(m_name)}</div>'
+                    f'<div class="d1-tm-val">{html.escape(pct_prod_str)}</div>'
+                )
+            elif rw >= 4.5 and rh >= 7.0:
+                zm_txt = f'<div class="d1-tm-val">{html.escape(pct_prod_str)}</div>'
+            else:
+                zm_txt = ""
+
+            gx_c = px_l + pw * ((rx + rw * 0.5) / 100.0)
+            gy_t = py_t + (7.0 if show_group_hdr else 0.0) + eff_ph * (ry / 100.0)
+            gy_b = py_t + (7.0 if show_group_hdr else 0.0) + eff_ph * ((ry + rh) / 100.0)
+            pos_cls = _tm_tip_pos_cls(gx_c, gy_t, gy_b)
+            zpos = _tm_zpos_attr(rx + rw * 0.5, 9.0 + 0.91 * ry, 9.0 + 0.91 * (ry + rh))
 
             tiles_html.append(
-                f'<div class="d1-tm-tile" title="{tip}" '
+                f'<div class="d1-tm-tile" data-zpos="{zpos}" '
                 f'style="left:{rx:.2f}%;top:{ry:.2f}%;width:{rw:.2f}%;height:{rh:.2f}%;">'
-                f'  <div class="d1-tm-inner" style="background:{bg};opacity:{opacity:.2f};">'
-                f'    {inner_txt}'
+                f'  <label for="{p_id}" class="d1-tm-hit-in"></label>'
+                f'  <label for="{root_id}" class="d1-tm-hit-out"></label>'
+                f'  <div class="d1-tm-inner" style="background:{bg_grad};">'
+                f'    <div class="d1-tm-ov-txt">{ov_txt}</div>'
+                f'    <div class="d1-tm-zm-txt">{zm_txt}</div>'
                 f'  </div>'
+                f'  <span class="d1-tm-tip {pos_cls}">'
+                f'    <span class="d1-tm-tip-head">'
+                f'      <span class="d1-dot" style="background:{donut_col};"></span>'
+                f'      <span>{html.escape(p_name)} → {html.escape(m_name)}</span>'
+                f'    </span>'
+                f'    <span class="d1-tm-tip-row"><span>Revenue:</span><b>{html.escape(rp_full)}</b></span>'
+                f'    <span class="d1-tm-tip-row"><span>Porsi di {html.escape(p_name)}:</span><b>{html.escape(pct_prod_str)}</b></span>'
+                f'    <span class="d1-tm-tip-row"><span>Porsi Total Revenue:</span><b>{html.escape(pct_tot_str)}</b></span>'
+                f'    <span class="d1-tm-tip-cta d1-tm-cta-in">Klik untuk perbesar {html.escape(p_name)} ↗</span>'
+                f'    <span class="d1-tm-tip-cta d1-tm-cta-out">Klik untuk kembali ke Semua Produk ↩</span>'
+                f'  </span>'
                 f'</div>'
             )
 
-    # Legend ringkas keluarga warna produk di bawah treemap
-    fam_pills = []
-    for p_idx, (p_name, mats) in enumerate(ordered_prods[:6]):
-        p_sum = sum(float(x["value"]) for x in mats)
-        p_pct = p_sum / total * 100.0
-        col = TREEMAP_FAMILIES[p_idx % len(TREEMAP_FAMILIES)][0]
-        fam_pills.append(
-            f'<span class="d1-tm-leg-pill">'
-            f'  <span class="d1-dot" style="background:{col};"></span>'
-            f'  <span>{html.escape(p_name)} <b>{p_pct:.0f}%</b></span>'
-            f'</span>'
+        groups_html.append(
+            f'<div class="d1-tm-group {g_cls}" style="left:{px_l:.2f}%;top:{py_t:.2f}%;width:{pw:.2f}%;height:{ph:.2f}%;">'
+            f'  <div class="d1-tm-group-frame" style="background:{hdr_col};">'
+            f'    {group_hdr_html}'
+            f'    <div class="d1-tm-subcanvas">{"".join(tiles_html)}</div>'
+            f'  </div>'
+            f'</div>'
         )
 
     return f"""
-    <div class="d1-tm-wrap">
+    <div class="d1-tm-wrap" id="d1-tm-wrap-{uid}">
+      <style>{' '.join(scoped_css)}</style>
+      {''.join(radios_html)}
+      <div class="d1-tm-pathbar">
+        {''.join(pathbars_html)}
+      </div>
       <div class="d1-tm-canvas">
-        {''.join(tiles_html)}
+        <div class="d1-tm-stage d1-tm-view-root">
+          {''.join(groups_html)}
+        </div>
       </div>
       <div class="d1-tm-legend">
         {''.join(fam_pills)}
@@ -1068,10 +1431,50 @@ def build_dashboard1_html(
     yearly_ins_html = _render_insight_box(insights["yearly"])
 
     # ---- Panel Baris 2: 3 Kartu Komposisi ----
-    prod_donut_html = _build_share_donut_html(prod_qty, unit_label="pcs", center_sub="TOTAL PCS")
-    prod_ins_html = _render_insight_box(insights["produk_qty"])
+    # Sinkronkan identitas warna Produk antara Donut Quantity (kiri) dan Treemap Revenue (tengah)
+    # agar satu produk yang sama tidak pernah berganti warna di dua grafik bersebelahan.
+    prod_family_map: dict[str, tuple[str, str, str]] = {}
+    fam_cursor = 0
+    for item in prod_qty:
+        lbl = str(item["label"])
+        if float(item["value"]) <= 0 or lbl in ("Lainnya", "Tidak diketahui"):
+            continue
+        if lbl not in prod_family_map:
+            prod_family_map[lbl] = PRODUCT_FAMILIES[fam_cursor % len(PRODUCT_FAMILIES)]
+            fam_cursor += 1
 
-    treemap_html = _build_treemap_html(treemap_rows)
+    tm_prod_totals: dict[str, float] = {}
+    for r in treemap_rows:
+        v = float(r["value"])
+        if v > 0:
+            p_nm = str(r["produk"])
+            tm_prod_totals[p_nm] = tm_prod_totals.get(p_nm, 0.0) + v
+    for p_nm, _ in sorted(tm_prod_totals.items(), key=lambda kv: kv[1], reverse=True):
+        if p_nm in ("Lainnya", "Tidak diketahui"):
+            continue
+        if p_nm not in prod_family_map:
+            prod_family_map[p_nm] = PRODUCT_FAMILIES[fam_cursor % len(PRODUCT_FAMILIES)]
+            fam_cursor += 1
+
+    prod_donut_color_map = {k: v[0] for k, v in prod_family_map.items()}
+    prod_donut_html = _build_share_donut_html(
+        prod_qty,
+        unit_label="pcs",
+        center_sub="TOTAL PCS",
+        palette=[fam[0] for fam in PRODUCT_FAMILIES],
+        color_map=prod_donut_color_map,
+    )
+    prod_ins_html = _render_insight_box(insights["produk_qty"])
+    prod_valid = [x for x in prod_qty if float(x["value"]) > 0]
+    if prod_valid:
+        p_tot_q = sum(float(x["value"]) for x in prod_valid)
+        top_prod_badge = f"Top: {prod_valid[0]['label']} · {float(prod_valid[0]['value']) / p_tot_q * 100.0:.0f}%"
+        if len(top_prod_badge) > 26:
+            top_prod_badge = top_prod_badge[:24] + "…"
+    else:
+        top_prod_badge = "Top: -"
+
+    treemap_html = _build_treemap_html(treemap_rows, prod_family_map=prod_family_map)
     tm_ins_html = _render_insight_box(insights["treemap"])
     if treemap_rows:
         best_tm = max(treemap_rows, key=lambda r: float(r["value"]))
@@ -1081,8 +1484,21 @@ def build_dashboard1_html(
     else:
         top_tm_badge = "Top: -"
 
-    teknik_donut_html = _build_share_donut_html(teknik_orders, unit_label="pesanan", center_sub="PESANAN")
+    teknik_donut_html = _build_share_donut_html(
+        teknik_orders,
+        unit_label="pesanan",
+        center_sub="PESANAN",
+        palette=TEKNIK_PALETTE,
+    )
     teknik_ins_html = _render_insight_box(insights["teknik"])
+    tek_valid = [x for x in teknik_orders if float(x["value"]) > 0]
+    if tek_valid:
+        t_tot_o = sum(float(x["value"]) for x in tek_valid)
+        top_tek_badge = f"Top: {tek_valid[0]['label']} · {float(tek_valid[0]['value']) / t_tot_o * 100.0:.0f}%"
+        if len(top_tek_badge) > 26:
+            top_tek_badge = top_tek_badge[:24] + "…"
+    else:
+        top_tek_badge = "Top: -"
 
     return f"""
 <style>
@@ -1319,8 +1735,14 @@ def build_dashboard1_html(
     opacity: 0;
     transition: opacity 0.14s ease;
   }}
+  .d1-pt-hover-ring {{
+    transition: fill-opacity 0.14s ease;
+  }}
   .d1-pt-group:hover .d1-pt-dot-hoveronly {{
     opacity: 1;
+  }}
+  .d1-pt-group:hover .d1-pt-hover-ring {{
+    fill-opacity: 0.15;
   }}
   .d1-pt-group:hover .d1-hover-guide {{
     opacity: 0.7;
@@ -1330,34 +1752,31 @@ def build_dashboard1_html(
     pointer-events: none;
     transition: opacity 0.15s ease;
   }}
-  .d1-pt-callout-default {{
-    opacity: 1;
-  }}
-  .d1-interactive-svg:has(.d1-pt-group:hover) .d1-pt-callout-default {{
-    opacity: 0;
-  }}
-  .d1-interactive-svg:has(.d1-pt-group:hover) .d1-peak-static {{
-    opacity: 0.25;
-  }}
   .d1-pt-group:hover .d1-pt-callout {{
     opacity: 1 !important;
   }}
-  .d1-pt-group:hover .d1-yr-bar {{
-    opacity: 0.88;
+  .d1-yr-bar-hover {{
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }}
+  .d1-pt-group:hover .d1-yr-bar-hover {{
+    opacity: 0.14;
   }}
 
-  /* Donut & Legend Rapat (tanpa gap menganga) */
+  /* Donut Bersih & Tenang Tanpa Progress Bar (Ramah Admin/Owner UMKM) */
   .d1-donut-cluster {{
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 10px;
+    justify-content: center;
+    gap: 12px;
     width: 100%;
+    margin: auto 0;
   }}
   .d1-donut-wrap {{
     position: relative;
-    width: 166px;
-    height: 166px;
+    width: 174px;
+    height: 174px;
     margin: 0 auto;
     display: flex;
     align-items: center;
@@ -1367,14 +1786,13 @@ def build_dashboard1_html(
     width: 100%;
     height: 100%;
     display: block;
+    overflow: visible;
   }}
   .d1-donut-seg {{
-    transition: stroke-width 0.18s ease, opacity 0.18s ease;
+    transform-box: view-box;
+    transform-origin: 50% 50%;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
     cursor: pointer;
-  }}
-  .d1-donut-seg:hover {{
-    stroke-width: 27;
-    opacity: 0.92;
   }}
   .d1-donut-center {{
     position: absolute;
@@ -1385,14 +1803,55 @@ def build_dashboard1_html(
     justify-content: center;
     pointer-events: none;
   }}
+  .d1-donut-center-default {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 0.16s ease;
+  }}
+  .d1-donut-center-item {{
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    max-width: 88px;
+    opacity: 0;
+    transition: opacity 0.16s ease;
+  }}
+  .d1-donut-hover-pct {{
+    font-size: 18px;
+    font-weight: 800;
+    line-height: 1.05;
+  }}
+  .d1-donut-hover-name {{
+    font-size: 9.8px;
+    font-weight: 700;
+    color: #0F172A;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 86px;
+  }}
+  .d1-donut-hover-val {{
+    font-size: 9px;
+    font-weight: 600;
+    color: #64748B;
+    margin-top: 1px;
+    white-space: nowrap;
+  }}
   .d1-donut-num {{
     font-size: 22px;
     font-weight: 800;
     color: #0F172A;
     line-height: 1.05;
+    letter-spacing: -0.02em;
   }}
   .d1-donut-lbl {{
-    font-size: 9px;
+    font-size: 8.8px;
     font-weight: 700;
     color: #94A3B8;
     letter-spacing: 0.08em;
@@ -1400,7 +1859,7 @@ def build_dashboard1_html(
   }}
   .d1-donut-top-pill {{
     margin-top: 4px;
-    font-size: 9.5px;
+    font-size: 9.2px;
     font-weight: 800;
     color: #312E81;
     background: #EEF2FF;
@@ -1411,6 +1870,8 @@ def build_dashboard1_html(
 
   .d1-share-list {{
     width: 100%;
+    max-width: 380px;
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -1419,28 +1880,76 @@ def build_dashboard1_html(
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 5px 9px;
-    border-radius: 8px;
+    gap: 10px;
+    padding: 6px 11px;
+    border-radius: 9px;
     background: #F8FAFC;
     border: 1px solid #EEF2F7;
     font-size: 11.5px;
+    cursor: pointer;
+    transition: opacity 0.16s ease, background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   }}
   .d1-share-row-top {{
-    background: #F4F6FF;
+    background: #F5F7FF;
     border-color: #DBE4FF;
   }}
   .d1-share-left {{
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
   }}
   .d1-dot {{
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
     flex-shrink: 0;
+    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.12);
+  }}
+
+  /* Cross-highlight lembut irisan donut <-> baris legend */
+  .d1-donut-cluster:has([data-seg]:hover) .d1-donut-seg {{
+    opacity: 0.44;
+  }}
+  .d1-donut-cluster:has([data-seg]:hover) .d1-share-row {{
+    opacity: 0.58;
+  }}
+  .d1-donut-cluster:has([data-seg]:hover) .d1-donut-center-default {{
+    opacity: 0;
+  }}
+  .d1-donut-cluster:has([data-seg="0"]:hover) .d1-donut-seg[data-seg="0"],
+  .d1-donut-cluster:has([data-seg="1"]:hover) .d1-donut-seg[data-seg="1"],
+  .d1-donut-cluster:has([data-seg="2"]:hover) .d1-donut-seg[data-seg="2"],
+  .d1-donut-cluster:has([data-seg="3"]:hover) .d1-donut-seg[data-seg="3"],
+  .d1-donut-cluster:has([data-seg="4"]:hover) .d1-donut-seg[data-seg="4"],
+  .d1-donut-cluster:has([data-seg="5"]:hover) .d1-donut-seg[data-seg="5"],
+  .d1-donut-cluster:has([data-seg="6"]:hover) .d1-donut-seg[data-seg="6"],
+  .d1-donut-cluster:has([data-seg="7"]:hover) .d1-donut-seg[data-seg="7"] {{
+    opacity: 1;
+    transform: scale(1.032);
+  }}
+  .d1-donut-cluster:has([data-seg="0"]:hover) .d1-share-row[data-seg="0"],
+  .d1-donut-cluster:has([data-seg="1"]:hover) .d1-share-row[data-seg="1"],
+  .d1-donut-cluster:has([data-seg="2"]:hover) .d1-share-row[data-seg="2"],
+  .d1-donut-cluster:has([data-seg="3"]:hover) .d1-share-row[data-seg="3"],
+  .d1-donut-cluster:has([data-seg="4"]:hover) .d1-share-row[data-seg="4"],
+  .d1-donut-cluster:has([data-seg="5"]:hover) .d1-share-row[data-seg="5"],
+  .d1-donut-cluster:has([data-seg="6"]:hover) .d1-share-row[data-seg="6"],
+  .d1-donut-cluster:has([data-seg="7"]:hover) .d1-share-row[data-seg="7"] {{
+    opacity: 1;
+    background: #FFFFFF;
+    border-color: #A5B4FC;
+    box-shadow: 0 2px 8px rgba(49, 46, 129, 0.07);
+  }}
+  .d1-donut-cluster:has([data-seg="0"]:hover) .d1-donut-center-item[data-seg="0"],
+  .d1-donut-cluster:has([data-seg="1"]:hover) .d1-donut-center-item[data-seg="1"],
+  .d1-donut-cluster:has([data-seg="2"]:hover) .d1-donut-center-item[data-seg="2"],
+  .d1-donut-cluster:has([data-seg="3"]:hover) .d1-donut-center-item[data-seg="3"],
+  .d1-donut-cluster:has([data-seg="4"]:hover) .d1-donut-center-item[data-seg="4"],
+  .d1-donut-cluster:has([data-seg="5"]:hover) .d1-donut-center-item[data-seg="5"],
+  .d1-donut-cluster:has([data-seg="6"]:hover) .d1-donut-center-item[data-seg="6"],
+  .d1-donut-cluster:has([data-seg="7"]:hover) .d1-donut-center-item[data-seg="7"] {{
+    opacity: 1;
   }}
   .d1-share-name {{
     color: #334155;
@@ -1450,110 +1959,427 @@ def build_dashboard1_html(
     text-overflow: ellipsis;
   }}
   .d1-mini-rank {{
-    background: #312E81;
-    color: #FFFFFF;
+    background: #E0E7FF;
+    color: #312E81;
     font-size: 9px;
     font-weight: 800;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 999px;
     flex-shrink: 0;
   }}
   .d1-share-right {{
     display: inline-flex;
     align-items: baseline;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }}
   .d1-share-val {{
     color: #0F172A;
     font-weight: 800;
+    font-size: 11.5px;
+  }}
+  .d1-share-unit {{
+    color: #94A3B8;
+    font-weight: 500;
+    font-size: 10px;
   }}
   .d1-share-pct {{
     color: #64748B;
-    font-size: 10.5px;
+    font-size: 10.8px;
     font-weight: 700;
-    min-width: 32px;
+    min-width: 36px;
     text-align: right;
   }}
 
-  /* Treemap Modern */
+  /* Interactive Plotly-Style Animated Hierarchical Treemap */
+  @keyframes d1TmZoomTxtIn {{
+    from {{ opacity: 0; transform: translateY(3px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
+  }}
   .d1-tm-wrap {{
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     width: 100%;
     flex: 1;
+    position: relative;
   }}
+  .d1-tm-radio {{
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+    width: 0;
+    height: 0;
+  }}
+  .d1-tm-pathbar {{
+    background: #F5F8FF;
+    border: 1px solid #E0E7FF;
+    border-radius: 9px;
+    padding: 5px 10px;
+    min-height: 30px;
+    display: flex;
+    align-items: center;
+  }}
+  .d1-tm-path {{
+    display: none;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }}
+  .d1-tm-crumbs {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.2px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }}
+  .d1-tm-crumb-link {{
+    color: #312E81;
+    font-weight: 700;
+    cursor: pointer;
+    text-decoration: none;
+    padding: 1px 5px;
+    border-radius: 5px;
+    transition: background 0.14s ease;
+  }}
+  .d1-tm-crumb-link:hover {{
+    background: #E0E7FF;
+    color: #1E1B4B;
+  }}
+  .d1-tm-crumb-sep {{
+    color: #94A3B8;
+    font-weight: 700;
+  }}
+  .d1-tm-crumb-cur {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #0F172A;
+    font-weight: 800;
+  }}
+  .d1-tm-crumb-meta {{
+    color: #64748B;
+    font-size: 10.6px;
+    font-weight: 600;
+  }}
+  .d1-tm-hint {{
+    color: #64748B;
+    font-size: 10.2px;
+    font-weight: 500;
+    white-space: nowrap;
+  }}
+  .d1-tm-back-btn {{
+    background: #EEF2FF;
+    color: #312E81;
+    border: 1px solid #C7D2FE;
+    font-size: 10.2px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }}
+  .d1-tm-back-btn:hover {{
+    background: #E0E7FF;
+    border-color: #818CF8;
+  }}
+
   .d1-tm-canvas {{
     position: relative;
     width: 100%;
-    height: 278px;
+    height: 276px;
     border-radius: 12px;
+    background: #F8FAFC;
+    border: 1px solid #E8EEF6;
+    padding: 2px;
+    overflow: visible;
+  }}
+  .d1-tm-canvas:hover {{
+    z-index: 35;
+  }}
+  .d1-tm-stage {{
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }}
+  .d1-tm-group {{
+    position: absolute;
+    padding: 2.5px;
+    z-index: 2;
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      left 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      top 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      width 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      height 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.28s ease,
+      transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: left, top, width, height, opacity;
+  }}
+  .d1-tm-group:hover {{
+    z-index: 30;
+  }}
+  .d1-tm-group-frame {{
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    padding: 3px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }}
+  .d1-tm-group-hdr {{
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 7px 3px 7px;
+    color: #FFFFFF;
+    flex-shrink: 0;
+    border-radius: 6px 6px 0 0;
+    transition: background 0.16s ease, max-height 0.35s ease, padding 0.35s ease, opacity 0.25s ease;
+  }}
+  .d1-tm-group-hdr-compact {{
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    opacity: 0;
     overflow: hidden;
-    background: #F1F5F9;
+  }}
+  .d1-tm-group-hdr:hover {{
+    background: rgba(255, 255, 255, 0.11);
+  }}
+  .d1-tm-gh-name {{
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    text-shadow: 0 1px 2px rgba(15, 23, 42, 0.20);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .d1-tm-gh-pct {{
+    font-size: 9.6px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.94);
+    background: rgba(255, 255, 255, 0.16);
+    padding: 1px 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }}
+  .d1-tm-gh-zm {{
+    display: none;
+  }}
+  .d1-tm-subcanvas {{
+    position: relative;
+    flex: 1;
+    width: 100%;
+    min-height: 0;
   }}
   .d1-tm-tile {{
     position: absolute;
-    padding: 2px;
+    padding: 1.5px;
+    display: block;
+    z-index: 1;
+    transition:
+      left 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      top 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      width 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+      height 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+  }}
+  .d1-tm-tile:hover {{
+    z-index: 45;
+  }}
+  .d1-tm-hit-in,
+  .d1-tm-hit-out {{
+    position: absolute;
+    inset: 0;
+    z-index: 4;
     cursor: pointer;
+    margin: 0;
+  }}
+  .d1-tm-hit-out {{
+    display: none;
   }}
   .d1-tm-inner {{
     width: 100%;
     height: 100%;
-    border-radius: 8px;
-    padding: 7px 9px;
+    border-radius: 6px;
+    padding: 6px 8px;
     color: #FFFFFF;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     overflow: hidden;
-    transition: filter 0.16s ease, transform 0.16s ease;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+    transition: filter 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
   }}
   .d1-tm-tile:hover .d1-tm-inner {{
-    filter: brightness(1.09);
+    filter: brightness(1.07);
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.92), 0 3px 10px rgba(15, 23, 42, 0.15);
+  }}
+  .d1-tm-ov-txt,
+  .d1-tm-zm-txt {{
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+  }}
+  .d1-tm-zm-txt {{
+    display: none;
+    animation: d1TmZoomTxtIn 0.3s ease 0.12s both;
   }}
   .d1-tm-prod {{
-    font-size: 11px;
+    font-size: 10.8px;
     font-weight: 800;
-    line-height: 1.2;
+    line-height: 1.22;
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }}
   .d1-tm-mat {{
-    font-size: 10px;
-    font-weight: 500;
-    color: rgba(255, 255, 255, 0.86);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.96);
+    text-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     margin-bottom: auto;
-    padding-top: 1px;
+    padding-top: 2px;
   }}
   .d1-tm-val {{
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 700;
+    color: rgba(255, 255, 255, 0.95);
+    text-shadow: 0 1px 2px rgba(15, 23, 42, 0.20);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }}
+
+  /* Floating Plotly-Style Hover Tooltip pada Treemap */
+  .d1-tm-tip {{
+    position: absolute;
+    min-width: 192px;
+    max-width: 246px;
+    background: #1E293B;
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 8px 10px;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.26);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: 80;
+    transition: opacity 0.16s ease, visibility 0.16s ease;
+  }}
+  .d1-tm-tile:hover > .d1-tm-tip,
+  .d1-tm-group-hdr:hover > .d1-tm-tip {{
+    opacity: 1;
+    visibility: visible;
+  }}
+  .d1-tm-tip-up {{
+    bottom: calc(100% + 6px);
+  }}
+  .d1-tm-tip-dn {{
+    top: calc(100% + 6px);
+  }}
+  .d1-tm-tip-l {{
+    left: 0;
+  }}
+  .d1-tm-tip-r {{
+    right: 0;
+  }}
+  .d1-tm-tip-c {{
+    left: 50%;
+    transform: translateX(-50%);
+  }}
+  .d1-tm-tip-head {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 800;
+    color: #FFFFFF;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    padding-bottom: 4px;
+    margin-bottom: 1px;
+  }}
+  .d1-tm-tip-row {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 10.3px;
+    color: #CBD5E1;
+  }}
+  .d1-tm-tip-row b {{
+    color: #FFFFFF;
+    font-weight: 700;
+    white-space: nowrap;
+  }}
+  .d1-tm-tip-cta {{
+    margin-top: 3px;
+    padding-top: 3px;
+    border-top: 1px dashed rgba(148, 163, 184, 0.24);
+    font-size: 9.6px;
+    font-weight: 700;
+    color: #38BDF8;
+  }}
+  .d1-tm-cta-out {{
+    display: none;
+  }}
+
   .d1-tm-legend {{
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 10px;
-    padding-top: 2px;
+    gap: 5px 6px;
+    align-items: center;
+    padding-top: 1px;
+  }}
+  .d1-tm-all-swatch {{
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    flex-shrink: 0;
+    background: linear-gradient(135deg, #312E81 0%, #0EA5E9 100%);
+    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.12);
   }}
   .d1-tm-leg-pill {{
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11px;
+    font-size: 10.8px;
+    font-weight: 600;
     color: #475569;
     background: #F8FAFC;
-    border: 1px solid #EEF2F7;
-    border-radius: 999px;
-    padding: 2px 9px;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 3px 9px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  }}
+  .d1-tm-leg-pill:hover {{
+    background: #F5F7FF;
+    border-color: #A5B4FC;
+    color: #312E81;
   }}
   .d1-tm-leg-pill b {{
     color: #0F172A;
@@ -1715,8 +2541,9 @@ def build_dashboard1_html(
         <div class="d1-panel-head">
           <div>
             <h3 class="d1-h-title">Produk Terlaris (Quantity)</h3>
-            <p class="d1-h-sub">Porsi volume produksi berdasarkan pcs</p>
+            <p class="d1-h-sub">Porsi volume produksi fisik berdasarkan pcs</p>
           </div>
+          <span class="d1-badge-soft">{html.escape(top_prod_badge)}</span>
         </div>
         <div class="d1-divider"></div>
         {prod_donut_html}
@@ -1729,7 +2556,7 @@ def build_dashboard1_html(
         <div class="d1-panel-head">
           <div>
             <h3 class="d1-h-title">Revenue: Produk → Material</h3>
-            <p class="d1-h-sub">Hierarki kontribusi omzet per jenis bahan</p>
+            <p class="d1-h-sub">Kontribusi omzet per jenis produk &amp; bahan baku</p>
           </div>
           <span class="d1-badge-soft">{html.escape(top_tm_badge)}</span>
         </div>
@@ -1744,8 +2571,9 @@ def build_dashboard1_html(
         <div class="d1-panel-head">
           <div>
             <h3 class="d1-h-title">Jenis Teknik</h3>
-            <p class="d1-h-sub">Distribusi pesanan per metode pengerjaan</p>
+            <p class="d1-h-sub">Distribusi antrean pesanan per metode pengerjaan</p>
           </div>
+          <span class="d1-badge-soft">{html.escape(top_tek_badge)}</span>
         </div>
         <div class="d1-divider"></div>
         {teknik_donut_html}
