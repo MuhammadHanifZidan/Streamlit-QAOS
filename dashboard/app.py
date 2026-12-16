@@ -1,26 +1,38 @@
-"""Aplikasi Utama Dashboard Analitik Penjualan UMKM Bordir & Konveksi (Streamlit Orchestrator).
+"""Entrypoint aplikasi Streamlit dan orkestrator manajemen state dashboard analitik.
 
-Tujuan File:
-    Menghubungkan data hasil olahan `core/` dengan filter interaktif Streamlit serta mengatur
-    dua mode tampilan: mode eksplorasi mandiri (Sidebar + 2 Tab) dan mode integrasi `<iframe>`
-    untuk ditempelkan langsung ke halaman Web OMS utama (`?view=1` atau `?view=2`).
+Modul ini bertindak sebagai layer pengontrol (controller) yang menghubungkan pipeline
+akuisisi & perhitungan metrik pada paket `core/` dengan komponen visualisasi HTML/SVG
+pada `dashboard1_ui.py` dan `dashboard2_ui.py`.
 
-Keputusan Desain Analitik Data Scientist (Kenapa dibagi menjadi 2 Dashboard?):
-    - Dashboard 1 (Analisis Historis & Strategi Produk/Bahan): Dirancang untuk evaluasi bisnis
-      menyeluruh—melihat tren revenue sepanjang waktu, pertumbuhan pesanan tahunan (YoY),
-      komposisi kuantitas produksi, kombinasi Produk -> Material paling bernilai (Treemap),
-      serta beban kerja per metode/mesin (Sablon vs Bordir).
-    - Dashboard 2 (Ringkasan Eksekutif & Operasional Harian): Dirancang untuk pemantauan cepat
-      harian oleh admin Web OMS—fokus pada antrean produksi aktif (WIP), pesanan tertahan DP,
-      momentum 6 bulan terakhir vs aktivitas harian 7 hari terakhir, dan dominasi produk (Pareto).
+Arsitektur penyajian informasi dibagi menjadi dua perspektif analitik sesuai horison keputusan:
+1. Dashboard 1 (Evaluasi Historis & Strategi Produk-Material):
+   Berfokus pada analisis makro jangka panjang—meliputi tren revenue bulanan, pertumbuhan
+   volume pesanan tahunan (YoY), proporsi beban produksi fisik (`quantity`), pemetaan konsentrasi
+   omzet hierarkis `Produk -> Material` (Treemap untuk prioritas stok bahan baku), serta distribusi
+   frekuensi kerja per teknik produksi (`orders`).
+2. Dashboard 2 (Ringkasan Eksekutif & Pemantauan Operasional):
+   Berfokus pada kendali operasional harian—meliputi beban antrean produksi aktif (Work-in-Progress)
+   vs pesanan tertahan DP/pengiriman, perbandingan momentum 6 bulan terhadap aktivitas harian 7 hari
+   terakhir, kesehatan pemenuhan status pesanan, dan pangsa permintaan kategori produk.
 
-Jalankan dari root project:  streamlit run dashboard/app.py
+Mendukung dua mode pemanggilan:
+- Mode eksplorasi mandiri: menampilkan Sidebar + navigasi 2 Tab (`streamlit run dashboard/app.py`).
+- Mode integrasi headless (`?view=1` atau `?view=2`): menyembunyikan elemen kerangka Streamlit
+  agar dashboard dapat disematkan secara mulus ke dalam `<iframe>` aplikasi Web OMS utama.
 """
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # agar `import core` jalan
+# Tambahkan direktori root proyek ke `sys.path` karena saat Streamlit mengeksekusi
+# `dashboard/app.py`, working import path default berada di folder `dashboard/`.
+# Langkah ini menjamin paket internal `core` selalu dapat diimpor secara konsisten.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Pustaka eksternal & framework UI:
+# - `pandas`: validasi dan konversi batas parameter tanggal dari query string URL maupun widget.
+# - `requests`: menangkap kelas exception jaringan/HTTP secara spesifik pada batas antarmuka pengguna.
+# - `streamlit`: manajemen siklus hidup reaktif, caching memori berjangka (TTL), state sesi, dan filter UI.
+# - `components`: fallback perenderan kontainer HTML terisolasi untuk kompatibilitas lintas versi Streamlit.
 import pandas as pd
 import requests
 import streamlit as st
@@ -40,8 +52,11 @@ from dashboard.dashboard2_ui import (
     wrap_for_streamlit_html,
 )
 
+# Konfigurasi halaman wajib dipanggil sebagai perintah Streamlit pertama.
+# `layout="wide"` memaksimalkan ruang horizontal untuk kartu KPI multi-kolom dan grafik berdampingan.
 st.set_page_config(page_title="Dashboard Penjualan", page_icon="🧵", layout="wide")
 
+# Label status diperjelas konteks operasionalnya untuk membantu admin mengidentifikasi titik tahanan order.
 D2_STATUS_LABELS = {
     "draft": "Menunggu DP (Draft)",
     "confirmed": "Siap Dikirim (Dikonfirmasi)",
@@ -50,22 +65,28 @@ D2_STATUS_LABELS = {
     "cancelled": "Dibatalkan",
 }
 D2_STATUS_SHORT = {k: v[0] for k, v in STATUS_META.items()}
+
+# Streamlit mewajibkan setiap instance widget memiliki `key` unik meskipun berada di tab berbeda.
+# Tiga prefix ini mewakili panel Sidebar (`sb`), filter bar Tab 1 (`d1`), dan filter bar Tab 2 (`d2`).
 ALL_FILTER_PREFIXES = ("sb", "d1", "d2")
 
 
-# Keputusan DS (Caching): Data di-cache selama 300 detik (5 menit) agar setiap kali user mengubah
-# filter tanggal/produk/status, Streamlit tidak memanggil ulang HTTP API backend Express berulang-ulang.
-# Jika admin baru saja menginput pesanan baru di OMS, tersedia tombol "Refresh" untuk clear cache instan.
+# Strategi Caching Data (`ttl=300` detik / 5 menit):
+# Menyimpan DataFrame hasil akuisisi dan pembersihan awal di memori agar setiap interaksi perubahan
+# filter dieksekusi langsung di RAM oleh Pandas (orde milidetik) tanpa membebani REST API backend
+# dengan request HTTP berulang. Jika operator baru menginput transaksi, cache dapat dihapus instan
+# melalui tombol "Refresh".
 @st.cache_data(ttl=300, show_spinner="Mengambil data...")
 def load_data() -> pd.DataFrame:
-    """Ambil data dari sumber aktif (REST API OMS atau mode Mock) lalu jalankan pembersihan tipe & kategori."""
+    """Muat dataset pesanan dari sumber aktif dan jalankan normalisasi tipe/imputasi kategori."""
     return calc.clean(get_order_items())
 
 
-# ---------- load ----------
+# ---------- Akuisisi Data & Penanganan Kegagalan Awal ----------
 try:
     raw = load_data()
 except (requests.RequestException, OSError, ValueError) as e:
+    # Tangkap kegagalan koneksi API atau format payload secara terkontrol tanpa menampilkan stack trace mentah.
     st.error(f"Gagal memuat data: {e}")
     if st.button("Coba Lagi", type="primary"):
         load_data.clear()
@@ -73,32 +94,42 @@ except (requests.RequestException, OSError, ValueError) as e:
     st.stop()
 
 if raw.empty:
+    # Segera bersihkan cache apabila hasil awal kosong agar aplikasi tidak mengunci state kosong
+    # selama 5 menit penuh ketika database baru saja mulai diisi data.
     load_data.clear()
     st.info("Belum ada data pesanan di database.")
     if st.button("Refresh Data", type="primary"):
         st.rerun()
     st.stop()
 
-# Ekstrak batas tanggal & daftar opsi filter secara dinamis dari data aktual.
-# Keputusan DS: Secara default pesanan 'cancelled' tidak dicentang (`DEFAULT_EXCLUDED_STATUS`)
-# agar angka omzet awal mencerminkan transaksi valid, namun tetap tersedia di opsi filter jika
-# manajemen ingin mengaudit nilai pesanan yang batal.
+# Ekstraksi domain filter secara dinamis dari data aktual (data-driven filter options).
+# Jika suatu saat terdapat kategori produk atau metode teknik baru di database OMS, opsi filter
+# akan bertambah otomatis tanpa perlu mengubah kode daftar pilihan secara manual.
 dmin, dmax = raw["order_date"].min().date(), raw["order_date"].max().date()
 unique_status = set(raw["status"].dropna().unique())
-status_opts = ([k for k in calc.STATUS_LABELS if k in unique_status]
-               + sorted(unique_status - set(calc.STATUS_LABELS)))
+status_opts = (
+    [k for k in calc.STATUS_LABELS if k in unique_status]
+    + sorted(unique_status - set(calc.STATUS_LABELS))
+)
+# Pesanan berstatus `cancelled` dilepas dari pilihan awal agar angka utama merefleksikan omzet efektif,
+# namun tetap disediakan di daftar `status_opts` bila pengguna ingin menganalisis tingkat pembatalan.
 default_status = [s for s in status_opts if s not in calc.DEFAULT_EXCLUDED_STATUS]
 produk_opts = sorted(raw["produk"].dropna().unique())
 teknik_opts = sorted(raw["teknik"].dropna().unique())
 
-# Deteksi apakah dashboard sedang dibuka dari dalam <iframe> Web OMS utama (?view=1 atau ?view=2)
+# Baca parameter `?view=1` atau `?view=2` dari URL untuk menentukan apakah mode embed iframe aktif.
 iframe_target = get_iframe_target(st.query_params)
 
 
-# ---------- Inisialisasi & Sinkronisasi State Filter (Sidebar <-> Dashboard 1 <-> Dashboard 2) ----------
+# ---------- Manajemen & Sinkronisasi Dua Arah Session State Filter ----------
 def _init_filter_state() -> None:
-    """Inisialisasi state filter awal, mendukung pengiriman parameter filter lewat URL query
-    (mis. `?start=2026-01-01&status=production,finished`) untuk mempermudah integrasi dengan Web OMS."""
+    """Inisialisasi state filter satu kali per sesi pengguna, termasuk pembacaan filter awal dari URL.
+
+    Mendukung deep-linking melalui query parameter (contoh: `?start=2026-01-01&status=production,finished`)
+    sehingga aplikasi Web OMS induk dapat membuka dashboard langsung pada konteks laporan tertentu.
+    Seluruh nilai dari URL divalidasi dan dibatasi (clamped) terhadap domain data aktual untuk
+    mencegah `StreamlitAPIException` apabila parameter URL berada di luar rentang data.
+    """
     if "flt_initialized" in st.session_state:
         return
     q_start = st.query_params.get("start")
@@ -112,6 +143,7 @@ def _init_filter_state() -> None:
     except ValueError:
         init_end = dmax
 
+    # Sanitasi nilai kategori dari URL: hanya terima nilai yang benar-benar ada pada dataset.
     q_status = [s for s in parse_csv_query(st.query_params, "status") if s in status_opts]
     q_produk = [p for p in parse_csv_query(st.query_params, "produk") if p in produk_opts]
     q_teknik = [t for t in parse_csv_query(st.query_params, "teknik") if t in teknik_opts]
@@ -119,6 +151,7 @@ def _init_filter_state() -> None:
     init_per = (init_start, init_end)
     init_st = q_status or list(default_status)
 
+    # Salin nilai awal baik ke state kanonis (`flt_*`) maupun ke seluruh state widget (`sb_*`, `d1_*`, `d2_*`).
     for prefix in ("flt",) + ALL_FILTER_PREFIXES:
         st.session_state[f"{prefix}_periode"] = init_per
         st.session_state[f"{prefix}_status"] = list(init_st)
@@ -129,7 +162,11 @@ def _init_filter_state() -> None:
 
 
 def _make_sync_callback(source_prefix: str):
-    """Sinkronkan perubahan filter antar-panel agar pilihan user di Tab 1, Tab 2, dan Sidebar selalu konsisten."""
+    """Buat fungsi callback `on_change` untuk menyelaraskan nilai filter lintas panel (Sidebar, Tab 1, Tab 2).
+
+    Setiap objek `list` disalin secara eksplisit (`list(val)`) sebelum disebarkan ke key lain untuk
+    menghindari bug referensi objek bersama (shared mutable list reference) pada `st.session_state`.
+    """
     def _cb() -> None:
         for field in ("periode", "status", "produk", "teknik"):
             val = st.session_state[f"{source_prefix}_{field}"]
@@ -143,7 +180,7 @@ def _make_sync_callback(source_prefix: str):
 
 
 def _reset_filters() -> None:
-    """Kembalikan seluruh filter ke kondisi default awal (seluruh rentang tanggal, tanpa pesanan batal)."""
+    """Kembalikan state kanonis beserta seluruh widget filter ke konfigurasi default awal."""
     def_per = (dmin, dmax)
     for target in ("flt",) + ALL_FILTER_PREFIXES:
         st.session_state[f"{target}_periode"] = def_per
@@ -156,6 +193,7 @@ _init_filter_state()
 
 
 def _clamp_date(dt_val):
+    """Jaga agar nilai tanggal tidak keluar dari batas `[dmin, dmax]` apabila dataset berubah usai refresh."""
     return max(dmin, min(dmax, dt_val))
 
 
@@ -167,6 +205,9 @@ if isinstance(cur_rentang, (tuple, list)) and len(cur_rentang) == 2:
             st.session_state[f"{prefix}_periode"] = clamped
         cur_rentang = clamped
 
+# Catatan perilaku `st.date_input` mode rentang: saat pengguna baru mengeklik tanggal awal dan belum
+# mengeklik tanggal akhir pada kalender UI, Streamlit mengirim tuple berisi 1 elemen `(start,)`.
+# Flag `date_complete` mendeteksi kondisi transisi ini agar aplikasi menunggu klik kedua secara elegan.
 date_complete = isinstance(cur_rentang, (tuple, list)) and len(cur_rentang) == 2
 if date_complete:
     start, end = cur_rentang[0], cur_rentang[1]
@@ -178,6 +219,8 @@ status_sel = list(st.session_state["flt_status"])
 produk_sel = list(st.session_state["flt_produk"])
 teknik_sel = list(st.session_state["flt_teknik"])
 
+# Hitung jumlah dimensi filter yang sedang menyimpang dari pengaturan default untuk indikator badge UI
+# dan untuk mengatur status aktif/nonaktif tombol Reset.
 active_filter_count = sum([
     (start, end) != (dmin, dmax),
     set(status_sel) != set(default_status),
@@ -185,17 +228,22 @@ active_filter_count = sum([
     bool(teknik_sel),
 ])
 
+# Eksekusi penyaringan utama satu kali per siklus rerun; hasilnya dipakai bersama oleh ringkasan header & kedua tab.
 d = calc.apply_filters(raw, start, end, status_sel, produk_sel, teknik_sel)
 cur_kpi_summary = calc.kpi(d) if not d.empty else {"total_pesanan": 0, "total_quantity": 0}
 
-# Suntikkan CSS kustom (hasil redesign UI dengan bantuan Gen AI) untuk menyelaraskan tampilan
-# widget filter & tab bawaan Streamlit dengan desain visual Web OMS utama.
+# Terapkan stylesheet terpadu untuk menyelaraskan kartu filter, popover, dan tab Streamlit dengan tema aplikasi.
 st.html(get_dashboard2_filter_css())
 
 
 def render_themed_filter_bar(prefix: str) -> None:
-    """Render panel filter interaktif Streamlit (Periode, Status, Produk, Teknik, Reset & Refresh)
-    yang sudah di-styling kustom serta memuat badge transparansi bila berjalan dalam mode data Mock."""
+    """Render komponen bar filter interaktif (Periode, Status, Produk, Teknik, Reset, dan Refresh).
+
+    Parameter `prefix` membedakan namespace key widget antara kontainer Dashboard 1 (`'d1'`) dan
+    Dashboard 2 (`'d2'`), sementara callback `sync_cb` menjaga state keduanya tetap identik.
+    Juga meneruskan status `is_mock_mode()` ke header filter agar badge peringatan data simulasi
+    selalu tampil transparan apabila aplikasi tidak sedang terhubung ke API produksi.
+    """
     sync_cb = _make_sync_callback(prefix)
     st_summary = summarize_filter_selection(
         status_sel, status_opts, empty_means_all=False,
@@ -291,7 +339,11 @@ def render_themed_filter_bar(prefix: str) -> None:
 
 
 def _check_empty_or_incomplete(d_df: pd.DataFrame) -> bool:
-    """Tampilkan kartu pemberitahuan bertema bila rentang tanggal belum lengkap atau data kosong."""
+    """Validasi kesiapan subset data sebelum merender visualisasi; kembalikan `True` jika render harus ditunda.
+
+    Membedakan pesan panduan antara kondisi pemilihan rentang tanggal yang belum selesai (klik pertama)
+    dengan kondisi hasil filter kosong akibat kombinasi kriteria yang terlalu sempit.
+    """
     if not date_complete:
         st.html(
             '<div style="background:#FFFFFF;border:1px solid #E8EEF6;border-radius:16px;'
@@ -313,8 +365,12 @@ def _check_empty_or_incomplete(d_df: pd.DataFrame) -> bool:
 
 
 def _mount_custom_html(markup: str, fallback_height: int = 1040) -> None:
-    """Pasang komponen HTML/CSS/SVG kustom ke halaman Streamlit dengan fallback `components.html`
-    untuk menjaga kompatibilitas lintas versi Streamlit."""
+    """Sematkan markup HTML/SVG/JS visualisasi ke DOM Streamlit.
+
+    Mengutamakan `st.html(..., unsafe_allow_javascript=True)` (tersedia di Streamlit >= 1.50) agar
+    tinggi komponen menyesuaikan konten secara alami tanpa nested scrollbar, serta menyediakan fallback
+    `components.html` apabila dijalankan pada versi runtime Streamlit yang lebih lama.
+    """
     try:
         st.html(wrap_for_streamlit_html(markup), unsafe_allow_javascript=True)
     except TypeError:
@@ -323,8 +379,14 @@ def _mount_custom_html(markup: str, fallback_height: int = 1040) -> None:
 
 def render_dashboard1_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
                               start_dt, end_dt, status_list, produk_list, teknik_list) -> None:
-    """Hitung seluruh agregasi Data Science untuk Dashboard 1 dari `core.calculations`,
-    lalu kirim hasilnya ke layer presentasi HTML/SVG (`build_dashboard1_html`)."""
+    """Orkestrasi perhitungan metrik strategis Dashboard 1 dan teruskan ke perender visualisasi.
+
+    Catatan aliran data:
+    - `kpi_comparison` menerima `raw_df` (sebelum dipotong tanggal) karena membutuhkan akses ke
+      transaksi pada jendela periode sebelumnya (`previous_period`) untuk menghitung delta pertumbuhan.
+    - Lima fungsi agregasi grafik menerima `d_df` yang sudah terfilter agar tidak terjadi duplikasi
+      operasi penyaringan DataFrame.
+    """
     render_themed_filter_bar("d1")
     if _check_empty_or_incomplete(d_df):
         return
@@ -349,8 +411,7 @@ def render_dashboard1_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
 
 def render_dashboard2_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
                               start_dt, end_dt, status_list, produk_list, teknik_list) -> None:
-    """Hitung metrik operasional, tren 6 bulan, aktivitas 7 hari, dan popularitas produk dari
-    `core.calculations`, lalu render ke layer tampilan Dashboard 2 (`build_dashboard2_html`)."""
+    """Orkestrasi perhitungan metrik operasional & tren jangka pendek Dashboard 2."""
     render_themed_filter_bar("d2")
     if _check_empty_or_incomplete(d_df):
         return
@@ -367,10 +428,9 @@ def render_dashboard2_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
 
 
 if iframe_target in (1, 2):
-    # Mode Integrasi Web OMS (`?view=1` atau `?view=2`):
-    # CSS di bawah ini dibuat untuk menyembunyikan header, toolbar, footer, dan sidebar bawaan
-    # Streamlit (redesign tampilan embed dengan bantuan Gen AI) agar saat dipasang di `<iframe>`
-    # Web OMS utama, dashboard tampak menyatu seperti komponen native aplikasi web.
+    # Mode Embed Headless (`?view=1` atau `?view=2`):
+    # Sembunyikan seluruh krom bawaan Streamlit (header, toolbar, sidebar, footer, serta scrollbar
+    # internal container) agar tampilan menyatu penuh saat dimuat di dalam `<iframe>` aplikasi induk.
     st.html(
         """<style>
         header[data-testid="stHeader"],
@@ -412,9 +472,10 @@ if iframe_target in (1, 2):
         render_dashboard1_section(raw, d, start, end, status_sel, produk_sel, teknik_sel)
     else:
         render_dashboard2_section(raw, d, start, end, status_sel, produk_sel, teknik_sel)
+    # Hentikan eksekusi di sini agar sidebar dan tab mode mandiri di bawah tidak ikut dirender.
     st.stop()
 
-# ---------- mode normal: sidebar + 2 tab ----------
+# ---------- Mode Mandiri: Panel Filter Sidebar + Workspace 2 Tab ----------
 sync_sb = _make_sync_callback("sb")
 st.sidebar.header("Filter")
 if is_mock_mode():
@@ -454,7 +515,7 @@ if st.sidebar.button("Refresh data"):
     load_data.clear()
     st.rerun()
 
-# ---------- header & Tab ----------
+# ---------- Header Halaman & Navigasi Tab Analitik ----------
 st.title("Dashboard Penjualan")
 tab_main, tab_alt = st.tabs(["Dashboard 1", "Dashboard 2"])
 
