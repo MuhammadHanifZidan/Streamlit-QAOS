@@ -8,7 +8,14 @@ Tujuan Pengujian:
 from core import calculations as calc
 from core.mock import generate_mock_order_items
 from dashboard.dashboard1_ui import (
+    OTHER_SLICE_COLOR,
+    PRODUCT_FAMILIES,
+    TEKNIK_PALETTE,
+    UNKNOWN_SLICE_COLOR,
     _binary_treemap,
+    _build_full_trend_svg,
+    _build_share_donut_html,
+    _build_treemap_html,
     build_dashboard1_html,
     compute_dashboard1_insights,
 )
@@ -139,3 +146,109 @@ def test_iframe_target_supports_both_dashboards():
     assert get_iframe_target({"tab": "main"}) == 1
     assert get_iframe_target({"view": "2"}) == 2
     assert get_iframe_target({"iframe": "1"}) == 2
+
+
+def test_trend_hover_only_and_average_line_not_occluded():
+    svg = _build_full_trend_svg([
+        {"period": "2026-09", "value": 30_000_000.0},
+        {"period": "2026-10", "value": 30_000_000.0},
+        {"period": "2026-11", "value": 45_000_000.0},
+        {"period": "2026-12", "value": 25_000_000.0},
+    ])
+    # Tidak ada tooltip revenue statis/default (termasuk bulan paling recent maupun puncak)
+    assert "d1-pt-callout-default" not in svg
+    assert "d1-peak-static" not in svg
+    assert svg.count('class="d1-pt-callout"') == 4
+
+    # Urutan layer SVG: garis rata-rata berada DI BELAKANG garis tren & titik data (tidak menimpa data primer)
+    avg_pos = svg.index('class="d1-avg-layer"')
+    curve_pos = svg.index('class="d1-curve-layer"')
+    dots_pos = svg.index('class="d1-dots-layer"')
+    hover_pos = svg.index('class="d1-hover-layer"')
+    assert avg_pos < curve_pos < dots_pos < hover_pos
+    assert "Rata-rata: Rp 32,5 jt" in svg
+    assert "+25,0%" in svg or "-44,4%" in svg
+
+
+def test_donut_colors_distinct_and_synced_with_treemap():
+    donut = _build_share_donut_html(
+        [
+            {"label": "Kaos", "value": 400.0},
+            {"label": "Poloshirt", "value": 250.0},
+            {"label": "Jaket", "value": 120.0},
+            {"label": "Tidak diketahui", "value": 40.0},
+            {"label": "Lainnya", "value": 30.0},
+        ],
+        unit_label="pcs",
+        center_sub="TOTAL PCS",
+    )
+    assert "d1-donut-sep" in donut
+    assert "d1-share-track" not in donut
+    assert OTHER_SLICE_COLOR in donut
+    assert UNKNOWN_SLICE_COLOR in donut
+    # Pastikan semua 5 segmen memiliki warna unik (tidak ada tabrakan warna)
+    seg_fills = [
+        part.split('"', 1)[0]
+        for part in donut.split('class="d1-dot" style="background:')[1:]
+    ]
+    assert len(seg_fills) == 5
+    assert len(set(seg_fills)) == 5
+
+    # Pastikan Donut Produk & Treemap memakai warna produk yang konsisten walau urutan Qty != Revenue,
+    # serta Donut Jenis Teknik memakai palet terpisah (TEKNIK_PALETTE).
+    raw = generate_mock_order_items(n_orders=60, seed=5)
+    dmin, dmax = raw["order_date"].min().date(), raw["order_date"].max().date()
+    html_out = build_dashboard1_html(
+        cmp=calc.kpi_comparison(raw, dmin, dmax),
+        trend=calc.sales_trend(calc.apply_filters(raw, dmin, dmax)),
+        yearly=calc.orders_per_year(calc.apply_filters(raw, dmin, dmax)),
+        prod_qty=[{"label": "Topi", "value": 500.0}, {"label": "Jaket", "value": 100.0}],
+        treemap_rows=[
+            {"produk": "Jaket", "material": "Fleece", "value": 25_000_000.0},
+            {"produk": "Topi", "material": "Drill", "value": 10_000_000.0},
+        ],
+        teknik_orders=[{"label": "Bordir Komputer", "value": 30.0}, {"label": "Sablon DTF", "value": 20.0}],
+    )
+    assert TEKNIK_PALETTE[0] in html_out
+    # Legend Treemap untuk Jaket (#2 di Donut Qty -> PRODUCT_FAMILIES[1][0]) wajib memakai warna yang sama dengan Donut Qty
+    tm_leg = html_out.split('<div class="d1-tm-legend">', 1)[1].split("</div>", 1)[0]
+    jaket_pill = tm_leg.split("<span>Jaket ")[0].rsplit("background:", 1)[1].split(";", 1)[0]
+    assert jaket_pill == PRODUCT_FAMILIES[1][0]
+
+
+def test_interactive_plotly_style_treemap_hierarchy_and_drilldown():
+    rows = [
+        {"produk": "Kaos", "material": "Combed 30s", "value": 40_000_000.0},
+        {"produk": "Kaos", "material": "Combed 24s", "value": 20_000_000.0},
+        {"produk": "Poloshirt", "material": "Lacoste", "value": 25_000_000.0},
+        {"produk": "Jaket", "material": "Fleece", "value": 8_000_000.0},
+        {"produk": "Kemeja", "material": "Drill", "value": 3_000_000.0},
+        {"produk": "Hoodie", "material": "Fleece", "value": 2_000_000.0},
+        {"produk": "Topi", "material": "Canvas", "value": 1_200_000.0},
+        {"produk": "Tote Bag", "material": "Canvas", "value": 800_000.0},
+    ]
+    tm_html = _build_treemap_html(rows)
+
+    # 1. Pathbar & grup animasi spatial-morphing ala Plotly tersedia untuk seluruh 7 produk
+    assert "d1-tm-pathbar" in tm_html
+    assert "Semua Produk" in tm_html
+    assert "d1-tm-view-root" in tm_html
+    assert "width: 100% !important; height: 100% !important;" in tm_html
+    for idx in range(7):
+        assert f"d1-tm-g{idx}" in tm_html
+
+    # 2. Seluruh 7 produk muncul di pill legend drill-down (produk ke-7 'Tote Bag' tidak terpotong/terlewat)
+    tm_leg = tm_html.split('<div class="d1-tm-legend">', 1)[1].split("</div>", 1)[0]
+    assert "Tote Bag" in tm_leg
+
+    # 3. Tooltip menampilkan dual-share (% di dalam produk & % terhadap total revenue) serta tanpa opacity pudar
+    assert "Porsi di Kaos:" in tm_html
+    assert "Porsi Total Revenue:" in tm_html
+    assert ";opacity:" not in tm_html
+
+    # 4. Gaya aktif tombol filter 'Semua' dan tombol tiap Produk wajib seragam (tidak full-dark berbeda sendiri)
+    scoped_style = tm_html.split("<style>", 1)[1].split("</style>", 1)[0]
+    root_decl = scoped_style.split(".d1-tm-leg-root { ", 1)[1].split(" }", 1)[0]
+    p0_decl = scoped_style.split(".d1-tm-leg-p0 { ", 1)[1].split(" }", 1)[0]
+    assert root_decl == p0_decl
+    assert "#EEF2FF" in root_decl
