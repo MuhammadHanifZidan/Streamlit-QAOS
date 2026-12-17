@@ -60,6 +60,7 @@ def test_build_dashboard2_html_with_mock_data():
         "Menunggu DP",
         "Siap Dikirim",
         "Produk Terpopuler",
+        "1 pesanan bisa &gt;1 produk",
         "Kategori Terlaris:",
         "#1 Terlaris",
         "d2-donut-cluster",
