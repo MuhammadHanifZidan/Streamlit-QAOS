@@ -1,0 +1,17 @@
+Tanggal Order,Jenis Produk,Material,Total Qty (Pcs),Metode Pengerjaan,Bahan Khusus Polyflex,Titik / Posisi Aplikasi,Ukuran Desain,Stok Bahan Baku (Ready / Kosong),Status Pesanan (Normal / Mendesak),No. Invoice,Status_Target
+2026-10-02,Jersey,Dryfit Grade A,40,Jersey,Bukan Polyflex,Full print,Full print,Ready,Normal,INV-QA-202610-001,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-05,Jersey,Dryfit Grade A,40,Jersey,Bukan Polyflex,Full print,Full print,Ready,Normal,INV-QA-202610-002,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-10,Jersey,Dryfit Grade A,64,Jersey,Bukan Polyflex,Full print,Full print,Ready,Normal,INV-QA-202610-003,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-10,Jersey,Dryfit Grade A,40,Jersey,Bukan Polyflex,Full print,Full print,Ready,Normal,INV-QA-202610-004,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-11,Jersey,Embos Topo,12,Jersey,Bukan Polyflex,Full print,Jersey Embos Topo + kerah Polo comb.,Ready,Normal,INV-QA-202610-005,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-13,Jersey,Dryfit Grade A,60,Jersey,Bukan Polyflex,Full print,Full print,Ready,Normal,INV-QA-202610-006,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-20,Kaos Oblong,Cotton Combed 30s,90,Sablon DTF,Bukan Polyflex,Dada depan A4,Logo 25X15 cm,Ready,Normal,INV-QA-202610-007,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-22,Topi,Baseball,100,Bordir Komputer,Bukan Polyflex,Depan,Logo 5x5 cm,Ready,Mendesak,INV-QA-202610-008,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-25,Kaos Oblong,Cotton Combed 30s,21,Sablon DTF,Bukan Polyflex,Dada Kiri dan belakang,Logo 6x6 cm,Ready,Mendesak,INV-QA-202610-009,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-10-28,Kaos Oblong,Cotton Combed 24s,90,Sablon DTF,Bukan Polyflex,Dada depan A3,Logo 29x30 cm,Ready,Normal,INV-QA-202610-010,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-02,Kaos Oblong,Cotton Combed 24s,1,Sablon DTF,Bukan Polyflex,Dada Kiri & Punggung,"Logo 8x8 cm, Punggung 25x10 cm",Ready,Mendesak,INV-QA-202611-001,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-02,Kaos Oblong,Cotton Combed 30s,36,Sablon DTF,Bukan Polyflex,"Dada Kiri, Punggung, lengan","Logo 8x8 cm, Punggung 25x10 cm, Logo 8x8 cm",Ready,Normal,INV-QA-202611-002,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-10,Kaos Oblong,Cotton Combed 30s,26,Sablon DTF,Bukan Polyflex,Dada Kiri,Logo 6x6 cm,Ready,Normal,INV-QA-202611-003,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-15,Kaos Oblong,Cotton Combed 30s,33,Sablon DTF,Bukan Polyflex,Dada tegah,Logo 15x8 cm,Ready,Normal,INV-QA-202611-004,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-24,Polo Shirt,Katun,18,Sablon Polyflex (Varian Tidak Tercatat),Polyflex,"dada kiri, kanan, punggung, list",Polyflex reflektor,Kosong,Normal,INV-QA-202611-005,BELUM TERSEDIA — tanggal produksi hanya estimasi manual
+2026-11-25,Polo Shirt,Katun,12,Bordir Komputer,Bukan Polyflex,Dada kiri,panjang 7cm lebar menyesuaikan,Ready,Mendesak,INV-QA-202611-006,BELUM TERSEDIA — tanggal produksi hanya estimasi manual

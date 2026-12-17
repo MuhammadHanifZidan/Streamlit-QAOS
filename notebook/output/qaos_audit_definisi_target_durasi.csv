@@ -1,0 +1,4 @@
+Definisi pembanding,Jumlah cocok,Total baris,Persentase cocok (%)
+Hari kerja Senin-Jumat untuk seluruh pesanan,262,300,87.33
+Hari kalender inklusif untuk seluruh pesanan,50,300,16.67
+Aturan owner: normal = Senin-Jumat; urgent = kalender,300,300,100.0
