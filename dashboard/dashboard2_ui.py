@@ -2035,7 +2035,7 @@ def build_dashboard2_html(
     <div class="d2-panel-head">
       <div>
         <h3 class="d2-h-title">Produk Terpopuler</h3>
-        <p class="d2-h-sub">Persentase kontribusi pesanan berdasarkan kategori produk</p>
+        <p class="d2-h-sub">Pangsa frekuensi pesanan per kategori produk (1 pesanan bisa &gt;1 produk)</p>
       </div>
       <span class="d2-top-cat-badge">{html.escape(top_badge_txt)}</span>
     </div>
