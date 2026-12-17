@@ -43,19 +43,25 @@ import requests
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXPRESS_URL = "http://localhost:5000"
+_DOTENV_PATH = PROJECT_ROOT / ".env"
+_DOTENV_MTIME: float | None = None
 
 
-def _load_dotenv(dotenv_path: Path) -> None:
+def _load_dotenv(dotenv_path: Path, override: bool = False) -> None:
     """Parser ringan file `.env` tanpa menambah dependensi eksternal (`python-dotenv`).
 
-    Menggunakan `os.environ.setdefault` (bukan penimpaan langsung) agar variabel environment
-    yang disuntikkan oleh sistem operasi atau container deployment (produksi) selalu memiliki
-    prioritas lebih tinggi dibandingkan nilai default lokal pada file `.env`.
+    Secara default (`override=False`) menggunakan `os.environ.setdefault` namun tetap menimpa
+    nilai string kosong (`""`) agar pengeditan `.env` dari template kosong langsung terbaca,
+    sementara variabel environment non-kosong dari sistem operasi/container tetap diprioritaskan.
+    Saat `override=True` (mis. file `.env` disimpan ulang ketika server Streamlit sedang berjalan),
+    nilai terbaru dari `.env` diterapkan langsung tanpa perlu me-restart proses Streamlit.
     """
+    global _DOTENV_MTIME, _CACHED_LOGIN_TOKEN
     if not dotenv_path.is_file():
         return
     try:
-        lines = dotenv_path.read_text(encoding="utf-8").splitlines()
+        mtime = dotenv_path.stat().st_mtime
+        lines = dotenv_path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return
 
@@ -77,18 +83,45 @@ def _load_dotenv(dotenv_path: Path) -> None:
         # Kupas tanda kutip tunggal/ganda pengapit nilai jika ada.
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
             val = val[1:-1]
-        os.environ.setdefault(key, val)
+        if override or key not in os.environ or (os.environ.get(key) == "" and val != ""):
+            os.environ[key] = val
+
+    if dotenv_path == _DOTENV_PATH:
+        if _DOTENV_MTIME is not None and mtime != _DOTENV_MTIME:
+            _CACHED_LOGIN_TOKEN = ""
+        _DOTENV_MTIME = mtime
 
 
-_load_dotenv(PROJECT_ROOT / ".env")
+def reload_dotenv(dotenv_path: Path | None = None, override: bool = True) -> None:
+    """Muat ulang file `.env` dari disk (dipanggil saat tombol Refresh/Coba Lagi ditekan atau file berubah)."""
+    target = dotenv_path if dotenv_path is not None else _DOTENV_PATH
+    _load_dotenv(target, override=override)
+
+
+def _refresh_dotenv_if_modified() -> None:
+    """Sinkronkan perubahan file `.env` secara otomatis apabila timestamp modifikasi file berubah."""
+    if not _DOTENV_PATH.is_file():
+        return
+    try:
+        mtime = _DOTENV_PATH.stat().st_mtime
+    except OSError:
+        return
+    if _DOTENV_MTIME is None or mtime != _DOTENV_MTIME:
+        _load_dotenv(_DOTENV_PATH, override=True)
+
+
+# Cache token JWT di memori proses untuk mencegah request login berulang setiap kali data dimuat ulang.
+_CACHED_LOGIN_TOKEN: str = ""
+_load_dotenv(_DOTENV_PATH)
 
 
 def is_mock_mode() -> bool:
     """Periksa apakah sumber data aktif diarahkan ke generator simulasi (`mock`).
 
     Dievaluasi secara dinamis dari environment variable agar perubahan variabel saat pengujian
-    (`monkeypatch` di `pytest`) langsung terbaca tanpa perlu memuat ulang modul.
+    (`monkeypatch` di `pytest`) maupun perubahan file `.env` langsung terbaca tanpa restart.
     """
+    _refresh_dotenv_if_modified()
     use_mock = os.getenv("USE_MOCK", "false").strip().lower() == "true"
     source = os.getenv("DATA_SOURCE", "mock" if use_mock else "api").strip().lower()
     return use_mock or source == "mock"
@@ -106,9 +139,6 @@ USE_MOCK = is_mock_mode()
 DATA_SOURCE = get_active_data_source()
 EXPRESS_URL = os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
 EXPRESS_TOKEN = os.getenv("EXPRESS_TOKEN", "")
-
-# Cache token JWT di memori proses untuk mencegah request login berulang setiap kali data dimuat ulang.
-_CACHED_LOGIN_TOKEN: str = ""
 
 # Kontrak skema output (1 baris = 1 item pesanan / order line-item).
 # Setiap perubahan skema API backend di masa mendatang cukup disesuaikan pemetaannya menuju
@@ -568,8 +598,38 @@ def _login_for_token(base_url: str, identifier: str, password: str, timeout: int
         json={"identifier": identifier, "password": password},
         timeout=timeout,
     )
-    resp.raise_for_status()
-    token = _clean_text(resp.json().get("token"))
+    if getattr(resp, "status_code", 200) in (400, 401):
+        # Fallback kompatibilitas skema payload login apabila backend mengharapkan key `email`.
+        alt_resp = requests.post(
+            login_url,
+            json={"email": identifier, "identifier": identifier, "password": password},
+            timeout=timeout,
+        )
+        if getattr(alt_resp, "status_code", 401) < 400:
+            resp = alt_resp
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (401, 403):
+            detail = ""
+            try:
+                err_json = exc.response.json()
+                if isinstance(err_json, dict):
+                    detail = str(err_json.get("message") or err_json.get("error") or "").strip()
+            except ValueError:
+                detail = ""
+            sfx = f" Pesan server: {detail}" if detail else ""
+            raise requests.HTTPError(
+                f"Login otomatis ke {login_url} ditolak ({exc.response.status_code}) untuk akun '{identifier}'. "
+                f"Pastikan EXPRESS_EMAIL & EXPRESS_PASSWORD di .env cocok dengan akun di server tersebut.{sfx}",
+                response=exc.response,
+            ) from exc
+        raise
+    body = resp.json()
+    raw_tok = body.get("token") if isinstance(body, dict) else None
+    if not raw_tok and isinstance(body, dict) and isinstance(body.get("data"), dict):
+        raw_tok = body["data"].get("token")
+    token = _clean_text(raw_tok)
     if not token:
         raise ValueError(f"Login ke {login_url} berhasil tetapi token JWT tidak ditemukan pada respons.")
     _CACHED_LOGIN_TOKEN = token
@@ -595,6 +655,7 @@ def load_from_api(
        diagnostik yang jelas agar mudah ditelusuri saat troubleshooting.
     """
     global _CACHED_LOGIN_TOKEN
+    _refresh_dotenv_if_modified()
 
     resolved_base = base_url if base_url is not None else os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
     endpoint = os.getenv("EXPRESS_ORDERS_ENDPOINT", "")
@@ -605,13 +666,14 @@ def load_from_api(
     password = os.getenv("EXPRESS_PASSWORD", "").strip()
 
     auth_token = explicit_token or _CACHED_LOGIN_TOKEN
-    if not auth_token and identifier and password:
-        auth_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
-
-    params = {k: v for k, v in {"start": start, "end": end}.items() if v is not None and v != ""}
-    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
 
     try:
+        if not auth_token and identifier and password:
+            auth_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
+
+        params = {k: v for k, v in {"start": start, "end": end}.items() if v is not None and v != ""}
+        headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+
         resp = requests.get(url, params=params, headers=headers, timeout=timeout)
         # Mekanisme self-healing saat token hasil login otomatis sudah melewati masa berlaku (TTL JWT habis).
         if resp.status_code == 401 and not explicit_token and identifier and password:
@@ -626,7 +688,7 @@ def load_from_api(
             f"Pastikan server backend sudah berjalan (mis. port 5000)."
         ) from exc
     except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 401:
+        if exc.response is not None and exc.response.status_code == 401 and "Login otomatis ke" not in str(exc):
             raise requests.HTTPError(
                 f"Akses ke {url} membutuhkan autentikasi (401). "
                 f"Isi EXPRESS_TOKEN atau EXPRESS_EMAIL & EXPRESS_PASSWORD pada file .env.",
