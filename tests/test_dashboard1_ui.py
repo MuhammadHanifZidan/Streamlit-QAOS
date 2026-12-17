@@ -61,6 +61,8 @@ def test_build_dashboard1_html_with_multiyear_mock_data():
         "TOTAL PCS",
         "Revenue: Produk → Material",
         "Jenis Teknik",
+        "SETUP TEKNIK",
+        "1 pesanan bisa &gt;1 teknik",
         "d1-tm-tile",
         "d1-donut-cluster",
         "d1-insight",
