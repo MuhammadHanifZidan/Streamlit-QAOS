@@ -14,6 +14,7 @@ from dashboard.dashboard1_ui import (
     UNKNOWN_SLICE_COLOR,
     _binary_treemap,
     _build_full_trend_svg,
+    _build_monthly_orders_svg,
     _build_share_donut_html,
     _build_treemap_html,
     build_dashboard1_html,
@@ -254,3 +255,69 @@ def test_interactive_plotly_style_treemap_hierarchy_and_drilldown():
     p0_decl = scoped_style.split(".d1-tm-leg-p0 { ", 1)[1].split(" }", 1)[0]
     assert root_decl == p0_decl
     assert "#EEF2FF" in root_decl
+
+
+def test_orders_bar_chart_toggle_defaults_to_monthly_for_single_year_and_yearly_for_multiyear():
+    raw = generate_mock_order_items(n_orders=200, seed=7)
+
+    # 1. Data hanya mencakup 1 tahun unik (== 1) -> default otomatis ke Bulanan
+    d_1yr = calc.apply_filters(raw, "2026-01-01", "2026-12-31")
+    assert d_1yr["order_date"].dt.year.nunique() == 1
+    html_1yr = build_dashboard1_html(
+        cmp=calc.kpi_comparison(raw, "2026-01-01", "2026-12-31"),
+        trend=calc.sales_trend(d_1yr),
+        yearly=calc.orders_per_year(d_1yr),
+        monthly_orders=calc.orders_per_month(d_1yr),
+        prod_qty=calc.share_by(d_1yr, "produk", "quantity"),
+        treemap_rows=calc.treemap(d_1yr),
+        teknik_orders=calc.share_by(d_1yr, "teknik", "orders"),
+        current_year=2026,
+    )
+    assert "d1-seg-wrap" in html_1yr
+    assert "Bulanan" in html_1yr and "Tahunan" in html_1yr
+    assert "Total Pesanan per Bulan" in html_1yr
+    assert "Total Pesanan per Tahun" in html_1yr
+    assert 'class="d1-ord-radio d1-ord-mode-mo" checked />' in html_1yr
+    assert 'class="d1-ord-radio d1-ord-mode-yr" />' in html_1yr
+
+    # 2. Data melintasi > 1 tahun unik -> default otomatis berganti ke Tahunan (tetap bisa diklik ke Bulanan)
+    d_multi = calc.apply_filters(raw, "2024-01-01", "2026-12-31")
+    assert d_multi["order_date"].dt.year.nunique() > 1
+    html_multi = build_dashboard1_html(
+        cmp=calc.kpi_comparison(raw, "2024-01-01", "2026-12-31"),
+        trend=calc.sales_trend(d_multi),
+        yearly=calc.orders_per_year(d_multi),
+        monthly_orders=calc.orders_per_month(d_multi),
+        prod_qty=calc.share_by(d_multi, "produk", "quantity"),
+        treemap_rows=calc.treemap(d_multi),
+        teknik_orders=calc.share_by(d_multi, "teknik", "orders"),
+        current_year=2026,
+    )
+    assert 'class="d1-ord-radio d1-ord-mode-mo" />' in html_multi
+    assert 'class="d1-ord-radio d1-ord-mode-yr" checked />' in html_multi
+
+    # 3. Verifikasi SVG bar chart bulanan & insight bulanan
+    mo_svg = _build_monthly_orders_svg([
+        {"period": "2026-01", "value": 10},
+        {"period": "2026-02", "value": 0},
+        {"period": "2026-03", "value": 15},
+    ])
+    assert 'aria-label="Total Pesanan per Bulan"' in mo_svg
+    assert "Rata-rata: 8,3/bln" in mo_svg
+    assert "d1MoPeakGrad" in mo_svg and "d1YrPeakGrad" not in mo_svg
+
+    ins_mo = compute_dashboard1_insights(
+        trend=[{"period": "2026-01", "value": 10_000_000.0}, {"period": "2026-02", "value": 12_000_000.0}],
+        yearly=[{"period": "2026", "value": 25}],
+        monthly_orders=[
+            {"period": "2026-01", "value": 10},
+            {"period": "2026-02", "value": 15},
+        ],
+        prod_qty=[],
+        treemap_rows=[],
+        teknik_orders=[],
+        current_year=2026,
+    )
+    assert ins_mo["monthly_orders"]["tone"] == "ok"
+    assert ins_mo["monthly_orders"]["tag"] == "Order Naik"
+    assert "+50,0%" in ins_mo["monthly_orders"]["html"]
