@@ -1487,7 +1487,7 @@ def build_dashboard1_html(
     teknik_donut_html = _build_share_donut_html(
         teknik_orders,
         unit_label="pesanan",
-        center_sub="PESANAN",
+        center_sub="SETUP TEKNIK",
         palette=TEKNIK_PALETTE,
     )
     teknik_ins_html = _render_insight_box(insights["teknik"])
@@ -2571,7 +2571,7 @@ def build_dashboard1_html(
         <div class="d1-panel-head">
           <div>
             <h3 class="d1-h-title">Jenis Teknik</h3>
-            <p class="d1-h-sub">Distribusi antrean pesanan per metode pengerjaan</p>
+            <p class="d1-h-sub">Frekuensi pekerjaan per teknik (1 pesanan bisa &gt;1 teknik)</p>
           </div>
           <span class="d1-badge-soft">{html.escape(top_tek_badge)}</span>
         </div>
@@ -2583,7 +2583,7 @@ def build_dashboard1_html(
   </div>
 
   <div class="d1-footnote">
-    Catatan: Revenue = nilai pesanan (bukan laba bersih maupun kas yang sudah diterima). Pesanan berstatus <b>cancelled</b> tidak dihitung secara default kecuali dipilih pada filter.
+    Catatan: Revenue = nilai pesanan (bukan laba bersih maupun kas yang sudah diterima). Pesanan berstatus <b>cancelled</b> tidak dihitung secara default kecuali dipilih pada filter. Pada grafik <b>Jenis Teknik</b>, 1 pesanan yang memuat beberapa metode pengerjaan dihitung di masing-masing teknik (setup kerja).
   </div>
 </div>
 """
