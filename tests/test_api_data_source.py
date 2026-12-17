@@ -242,3 +242,22 @@ def test_load_from_api_auto_login_and_connection_error(monkeypatch):
     monkeypatch.setattr(ds.requests, "get", broken_get)
     with pytest.raises(requests.ConnectionError, match="Tidak dapat terhubung ke API backend Express"):
         ds.load_from_api()
+
+
+def test_reload_dotenv_overwrites_stale_empty_env_vars(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("EXPRESS_EMAIL=\nEXPRESS_PASSWORD=\n", encoding="utf-8")
+    monkeypatch.setenv("EXPRESS_EMAIL", "")
+    monkeypatch.setenv("EXPRESS_PASSWORD", "")
+
+    ds.reload_dotenv(env_file, override=False)
+    assert ds.os.getenv("EXPRESS_EMAIL") == ""
+
+    # Saat pengguna mengisi .env dan menyimpan ulang, nilai kosong lama di os.environ wajib tergantikan
+    env_file.write_text(
+        "EXPRESS_EMAIL=admin@qaoskreasi.id\nEXPRESS_PASSWORD=QaosAdmin#2026\n",
+        encoding="utf-8",
+    )
+    ds.reload_dotenv(env_file, override=True)
+    assert ds.os.getenv("EXPRESS_EMAIL") == "admin@qaoskreasi.id"
+    assert ds.os.getenv("EXPRESS_PASSWORD") == "QaosAdmin#2026"
