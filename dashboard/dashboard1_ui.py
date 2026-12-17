@@ -5,7 +5,8 @@ Pembagian Peran di File Ini (Data Scientist vs Gen AI UI Redesign):
        - Menentukan struktur informasi & jenis visualisasi yang menjawab pertanyaan bisnis strategis UMKM:
          * 4 KPI Utama + Delta Periode Sebelumnya (mengukur skala bisnis & AOV).
          * Spline Area Chart Tren Bulanan + Garis Rata-rata (mendeteksi musiman/seasonality & puncak omzet).
-         * Bar Chart Total Pesanan per Tahun (mengevaluasi pertumbuhan volume order tahunan / YoY).
+         * Bar Chart Volume Pesanan Mode Ganda Bulanan | Tahunan (otomatis menampilkan pesanan bulanan
+           saat data masih mencakup 1 tahun, dan beralih ke evaluasi tahunan / YoY saat > 1 tahun).
          * Donut Chart Produk Terlaris berdasarkan Quantity/Pcs (mengukur serapan beban produksi fisik).
          * Treemap 2-Level Produk -> Material berdasarkan Revenue (menemukan kombinasi bahan baku 'cash cow').
          * Donut Chart Jenis Teknik berdasarkan Jumlah Pesanan (melihat beban antrean mesin Sablon vs Bordir).
@@ -224,6 +225,7 @@ def compute_dashboard1_insights(
     treemap_rows: list[dict],
     teknik_orders: list[dict],
     current_year: int | None = None,
+    monthly_orders: list[dict] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Hasilkan narasi temuan & rekomendasi bisnis berbasis aturan statistik (Rule-Based Storytelling).
 
@@ -339,6 +341,63 @@ def compute_dashboard1_insights(
             "html": f"Rekor tertinggi di tahun <b>{best_yr}</b> (<b>{best_yv} pesanan</b>). {note}",
         }
 
+    # 2b. Total Pesanan per Bulan (aktif saat mode toggle Bulanan dipilih / default 1 tahun)
+    mo_list = monthly_orders if monthly_orders is not None else []
+    mo_vals = [int(x["value"]) for x in mo_list]
+    mo_tot = sum(mo_vals)
+    if not mo_list or mo_tot <= 0:
+        month_ord_ins = {
+            "tone": "neutral",
+            "tag": "Info Bulanan",
+            "html": "Belum ada data pesanan bulanan pada filter ini.",
+        }
+    elif len(mo_list) == 1:
+        mo_lbl = html.escape(_period_full_label(str(mo_list[0]["period"])))
+        month_ord_ins = {
+            "tone": "info",
+            "tag": "Volume Bulanan",
+            "html": (
+                f"Tercatat <b>{fmt_angka(mo_vals[0])} pesanan</b> pada <b>{mo_lbl}</b>. "
+                f"Perluas rentang tanggal untuk melihat perbandingan volume antarbulan."
+            ),
+        }
+    else:
+        best_mi = max(range(len(mo_vals)), key=lambda i: mo_vals[i])
+        best_mo_lbl = html.escape(_period_full_label(str(mo_list[best_mi]["period"])))
+        best_mv = fmt_angka(mo_vals[best_mi])
+        avg_mo = mo_tot / len(mo_vals)
+        avg_mo_s = (
+            fmt_angka(avg_mo)
+            if (avg_mo >= 10 or abs(avg_mo - round(avg_mo)) < 0.05)
+            else f"{avg_mo:.1f}".replace(".", ",")
+        )
+        empty_mo = sum(1 for v in mo_vals if v <= 0)
+        prev_mv, last_mv = mo_vals[-2], mo_vals[-1]
+        last_mo_lbl = html.escape(_period_short_label(str(mo_list[-1]["period"]), include_year=True))
+
+        if prev_mv > 0:
+            mom_ord = (last_mv - prev_mv) / prev_mv * 100.0
+            mom_ord_s = fmt_pct(mom_ord, with_plus=True)
+            mo_tone = "ok" if mom_ord >= 5 else ("warn" if mom_ord <= -5 else "info")
+            mo_tag = "Order Naik" if mom_ord >= 5 else ("Order Melambat" if mom_ord <= -5 else "Order Stabil")
+            mo_note = (
+                f"Bulan terakhir (<b>{last_mo_lbl}</b>: {fmt_angka(last_mv)} pesanan) "
+                f"bergerak <b>{mom_ord_s}</b> vs bulan sebelumnya."
+            )
+        else:
+            mo_tone, mo_tag = "info", "Volume Bulanan"
+            mo_note = f"Bulan terakhir (<b>{last_mo_lbl}</b>) mencatat <b>{fmt_angka(last_mv)} pesanan</b>."
+
+        mo_gap = f" Terdapat <b>{empty_mo} bulan</b> tanpa pesanan." if empty_mo > 0 else ""
+        month_ord_ins = {
+            "tone": mo_tone,
+            "tag": mo_tag,
+            "html": (
+                f"Volume tertinggi di <b>{best_mo_lbl}</b> (<b>{best_mv} pesanan</b> · rata-rata {avg_mo_s}/bln). "
+                f"{mo_note}{mo_gap}"
+            ),
+        }
+
     # 3. Produk Terlaris (berdasarkan Quantity / Pcs)
     q_tot = sum(float(x["value"]) for x in prod_qty)
     if not prod_qty or q_tot <= 0:
@@ -438,6 +497,7 @@ def compute_dashboard1_insights(
     return {
         "trend": trend_ins,
         "yearly": year_ins,
+        "monthly_orders": month_ord_ins,
         "produk_qty": prod_ins,
         "treemap": tm_ins,
         "teknik": tk_ins,
@@ -696,6 +756,19 @@ def _build_full_trend_svg(points: list[dict]) -> str:
     """
 
 
+def _orders_avg_label(vals: list[int], unit: str) -> str:
+    """Format teks rata-rata pesanan (per bulan / per tahun) apabila minimal terdapat 2 periode aktif."""
+    if len(vals) < 2 or sum(vals) <= 0:
+        return ""
+    avg_v = sum(vals) / len(vals)
+    avg_disp = (
+        fmt_angka(avg_v)
+        if (avg_v >= 10 or abs(avg_v - round(avg_v)) < 0.05)
+        else f"{avg_v:.1f}".replace(".", ",")
+    )
+    return f"Rata-rata: {avg_disp}/{unit}"
+
+
 def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
     """Visualisasi 2 — Vertical Bar Chart Total Pesanan per Tahun (rendering SVG kustom dibantu Gen AI).
 
@@ -703,8 +776,8 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
     - Bar Chart vertikal dipilih untuk membandingkan besaran diskrit antar-tahun. Tahun yang sedang
       berjalan diberi warna berbeda & tanda bintang (`*`) agar adil saat dibandingkan dengan tahun penuh.
     """
-    vw, vh = 420, 255
-    pad_l, pad_r, pad_t, pad_b = 40, 18, 38, 34
+    vw, vh = 540, 240
+    pad_l, pad_r, pad_t, pad_b = 34, 6, 22, 32
     plot_l, plot_r = pad_l, vw - pad_r
     plot_t, plot_b = pad_t, vh - pad_b
     plot_w, plot_h = plot_r - plot_l, plot_b - plot_t
@@ -729,35 +802,27 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
         tv = int(step * idx)
         gy = y_of(tv)
         grid_parts.append(
-            f'<line x1="6" y1="{gy:.2f}" x2="{plot_r:.2f}" y2="{gy:.2f}" stroke="#EFF3F9" stroke-width="1" />'
-            f'<text x="6" y="{gy - 5:.2f}" fill="#A3B1C6" font-size="10.2" font-weight="500">'
+            f'<line x1="2" y1="{gy:.2f}" x2="{plot_r:.2f}" y2="{gy:.2f}" stroke="#EFF3F9" stroke-width="1" />'
+            f'<text x="2" y="{gy - 5:.2f}" fill="#A3B1C6" font-size="10.2" font-weight="500">'
             f'{html.escape(fmt_angka(tv))}</text>'
         )
 
     avg_svg = ""
-    if len(vals) >= 2 and sum(vals) > 0:
+    atxt = _orders_avg_label(vals, "thn")
+    if atxt:
         avg_v = sum(vals) / len(vals)
         ay = y_of(avg_v)
-        atxt = f"Rata-rata: {fmt_angka(avg_v)}/thn"
-        leg_w = 26.0 + _svg_text_width(atxt, 9.5) + 7.5
-        leg_x = max(plot_l, plot_r - leg_w)
-        leg_y = 5.0
         avg_svg = (
             f'<g class="d1-avg-layer" pointer-events="none">'
+            f'<title>{html.escape(atxt)}</title>'
             f'<line x1="{plot_l:.2f}" y1="{ay:.2f}" x2="{plot_r:.2f}" y2="{ay:.2f}" '
-            f'stroke="#D97706" stroke-width="1.45" stroke-dasharray="6 4" stroke-opacity="0.85" stroke-linecap="round" />'
-            f'<rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="18" rx="5" '
-            f'fill="#FFFBEB" stroke="#FCD34D" stroke-width="0.95" />'
-            f'<line x1="{leg_x + 7.5:.2f}" y1="{leg_y + 9:.2f}" x2="{leg_x + 21.5:.2f}" y2="{leg_y + 9:.2f}" '
-            f'stroke="#D97706" stroke-width="1.7" stroke-dasharray="4 2.5" stroke-linecap="round" />'
-            f'<text x="{leg_x + 26:.2f}" y="{leg_y + 12.3:.2f}" fill="#92400E" font-size="9.5" font-weight="700">'
-            f'{html.escape(atxt)}</text>'
+            f'stroke="#D97706" stroke-width="1.5" stroke-dasharray="6 4" stroke-opacity="0.85" stroke-linecap="round" />'
             f'</g>'
         )
 
     n = len(yearly)
     slot_w = plot_w / max(n, 1)
-    bar_w = min(46.0, slot_w * 0.56)
+    bar_w = min(52.0, slot_w * 0.56)
     peak_i = max(range(n), key=lambda i: vals[i]) if max_v > 0 else -1
 
     bars_visual = []
@@ -793,14 +858,16 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
 
         star = "★ " if is_peak else ""
         pill_val = f"{fmt_angka(cnt)} pesanan{yoy_sfx}"
-        pill_w = max(124, (len(star) + len(yr_str) + 2 + len(pill_val)) * 6.1 + 18)
+        pill_w = max(124, _svg_text_width(f"{star}{yr_str}: {pill_val}", 10.8) + 22.0)
         pill_h = 27
-        pill_x = min(max(cx - pill_w / 2, 6), vw - pill_w - 6)
-        pill_y = max(3, by_adj - pill_h - 8)
+        pill_x = min(max(cx - pill_w / 2, 4.0), vw - pill_w - 4.0)
+        pill_y = by_adj - pill_h - 8.0
+        if pill_y < 2.0:
+            pill_y = min(by_adj + 10.0, plot_b - pill_h - 4.0)
 
         top_fill = "#312E81" if is_peak else "#475569"
         top_num = (
-            f'<text x="{cx:.2f}" y="{max(28.0, by_adj - 5):.2f}" text-anchor="middle" '
+            f'<text x="{cx:.2f}" y="{max(14.0, by_adj - 5):.2f}" text-anchor="middle" '
             f'fill="{top_fill}" font-size="10.2" font-weight="700">{html.escape(fmt_angka(cnt))}</text>'
             if cnt > 0 else ""
         )
@@ -845,6 +912,187 @@ def _build_yearly_orders_svg(yearly: list[dict], current_year: int) -> str:
           <stop offset="100%" stop-color="#0284C7" />
         </linearGradient>
         <filter id="d1YrShadow" x="-15%" y="-20%" width="130%" height="150%">
+          <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.20" />
+        </filter>
+      </defs>
+      {''.join(grid_parts)}
+      {avg_svg}
+      <g class="d1-bars-layer">{''.join(bars_visual)}</g>
+      <g class="d1-hover-layer">{''.join(bars_hover)}</g>
+    </svg>
+    """
+
+
+def _build_monthly_orders_svg(monthly_orders: list[dict]) -> str:
+    """Visualisasi 2b — Vertical Bar Chart Total Pesanan per Bulan (pasangan mode Bulanan | Tahunan).
+
+    Alasan Pemilihan Chart (Data Scientist):
+    - Ketika histori data baru mencakup 1 tahun unik (atau saat pengguna ingin mengevaluasi fluktuasi
+      jumlah nota bulanan), tampilan 1 batang tahunan kurang informatif sehingga bar chart dipecah ke
+      resolusi bulanan dengan skala lebar batang & penjarangan label sumbu-X yang adaptif.
+    """
+    vw, vh = 540, 240
+    pad_l, pad_r, pad_t, pad_b = 34, 6, 22, 32
+    plot_l, plot_r = pad_l, vw - pad_r
+    plot_t, plot_b = pad_t, vh - pad_b
+    plot_w, plot_h = plot_r - plot_l, plot_b - plot_t
+
+    if not monthly_orders:
+        return (
+            f'<svg viewBox="0 0 {vw} {vh}" class="d1-svg" role="img">'
+            f'<text x="{vw/2}" y="{vh/2}" text-anchor="middle" fill="#94A3B8" font-size="13">'
+            'Belum ada data bulanan</text></svg>'
+        )
+
+    vals = [int(x["value"]) for x in monthly_orders]
+    max_v = max(vals) if vals else 0
+    step = max(1, math.ceil(_nice_step_4(max_v))) if max_v > 0 else 1
+    y_max = step * 4.0
+
+    def y_of(v: float) -> float:
+        return plot_b - (max(0.0, v) / y_max) * plot_h
+
+    grid_parts = []
+    for idx in range(5):
+        tv = int(step * idx)
+        gy = y_of(tv)
+        grid_parts.append(
+            f'<line x1="2" y1="{gy:.2f}" x2="{plot_r:.2f}" y2="{gy:.2f}" stroke="#EFF3F9" stroke-width="1" />'
+            f'<text x="2" y="{gy - 5:.2f}" fill="#A3B1C6" font-size="10.2" font-weight="500">'
+            f'{html.escape(fmt_angka(tv))}</text>'
+        )
+
+    avg_svg = ""
+    atxt = _orders_avg_label(vals, "bln")
+    if atxt:
+        avg_v = sum(vals) / len(vals)
+        ay = y_of(avg_v)
+        avg_svg = (
+            f'<g class="d1-avg-layer" pointer-events="none">'
+            f'<title>{html.escape(atxt)}</title>'
+            f'<line x1="{plot_l:.2f}" y1="{ay:.2f}" x2="{plot_r:.2f}" y2="{ay:.2f}" '
+            f'stroke="#D97706" stroke-width="1.5" stroke-dasharray="6 4" stroke-opacity="0.85" stroke-linecap="round" />'
+            f'</g>'
+        )
+
+    n = len(monthly_orders)
+    slot_w = plot_w / max(n, 1)
+    bar_ratio = 0.56 if n <= 8 else (0.62 if n <= 16 else (0.70 if n <= 36 else 0.75))
+    bar_w = min(48.0, max(1.8, slot_w * bar_ratio))
+    bar_rx = min(7.0, max(1.0, bar_w * 0.32))
+    peak_i = max(range(n), key=lambda i: vals[i]) if max_v > 0 else -1
+    multi_year = len({str(x["period"]).split("-")[0] for x in monthly_orders}) > 1
+
+    max_ticks = 7 if multi_year else 12
+    label_step = max(1, math.ceil(n / max_ticks)) if n > max_ticks else 1
+    min_tail_gap = max(1, math.ceil(label_step * 0.65)) if label_step > 1 else 1
+
+    bars_visual = []
+    bars_hover = []
+    for i, item in enumerate(monthly_orders):
+        p_str = str(item["period"])
+        cnt = vals[i]
+        is_peak = i == peak_i
+        is_last = i == n - 1
+        cx = plot_l + slot_w * (i + 0.5)
+        bx = cx - bar_w / 2
+        by = y_of(cnt)
+        bh = max(2.8 if cnt == 0 else 5.5, plot_b - by)
+        by_adj = plot_b - bh
+
+        if cnt == 0:
+            fill = "#E2E8F0"
+        elif is_peak:
+            fill = "url(#d1MoPeakGrad)"
+        elif is_last and n >= 2:
+            fill = "url(#d1MoLatestGrad)"
+        else:
+            fill = "url(#d1MoGrad)"
+
+        show_top_num = cnt > 0 and (n <= 12 or is_peak)
+        top_num = ""
+        if show_top_num:
+            top_fill = "#312E81" if is_peak else "#475569"
+            num_fs = "9.8" if n >= 10 else "10.2"
+            num_x = min(max(cx, plot_l + 8.0), plot_r - 8.0)
+            top_num = (
+                f'<text x="{num_x:.2f}" y="{max(14.0, by_adj - 5):.2f}" text-anchor="middle" '
+                f'fill="{top_fill}" font-size="{num_fs}" font-weight="700">{html.escape(fmt_angka(cnt))}</text>'
+            )
+
+        show_lbl = (
+            True
+            if label_step == 1
+            else ((i == 0) or is_last or (i % label_step == 0 and (n - 1 - i) >= min_tail_gap))
+        )
+        x_lbl_svg = ""
+        if show_lbl:
+            x_disp = _period_short_label(p_str, include_year=multi_year or n == 1)
+            l_fill = "#312E81" if is_peak else ("#0284C7" if (is_last and n >= 2) else "#64748B")
+            l_w = "700" if (is_peak or is_last) else "600"
+            lbl_fs = "10.2" if (not multi_year and n >= 10) else "10.5"
+            lx = min(max(cx, 20.0), vw - 18.0) if (multi_year or n > 12) else cx
+            x_lbl_svg = (
+                f'<text x="{lx:.2f}" y="{vh - 8:.2f}" text-anchor="middle" '
+                f'fill="{l_fill}" font-size="{lbl_fs}" font-weight="{l_w}">{html.escape(x_disp)}</text>'
+            )
+
+        mom_sfx = ""
+        if i > 0 and vals[i - 1] > 0:
+            mom = (cnt - vals[i - 1]) / vals[i - 1] * 100.0
+            mom_sfx = f" ({fmt_pct(mom, with_plus=True)} MoM)"
+
+        star = "★ " if is_peak else ""
+        p_lbl_raw = _period_short_label(p_str, include_year=True)
+        pill_val = f"{fmt_angka(cnt)} pesanan{mom_sfx}"
+        pill_w = max(124.0, _svg_text_width(f"{star}{p_lbl_raw}: {pill_val}", 10.8) + 22.0)
+        pill_h = 27
+        pill_x = min(max(cx - pill_w / 2, 4.0), vw - pill_w - 4.0)
+        pill_y = by_adj - pill_h - 8.0
+        if pill_y < 2.0:
+            pill_y = min(by_adj + 10.0, plot_b - pill_h - 4.0)
+
+        bars_visual.append(
+            f'<rect x="{bx:.2f}" y="{by_adj:.2f}" width="{bar_w:.2f}" height="{bh:.2f}" '
+            f'rx="{bar_rx:.2f}" fill="{fill}" class="d1-yr-bar" />'
+            f'{top_num}'
+            f'{x_lbl_svg}'
+        )
+
+        bars_hover.append(
+            f'<g class="d1-pt-group">'
+            f'<rect x="{cx - slot_w / 2:.2f}" y="{plot_t:.2f}" width="{slot_w:.2f}" '
+            f'height="{plot_h:.2f}" rx="4" fill="#312E81" class="d1-mo-slot-hover" />'
+            f'<rect x="{bx:.2f}" y="{by_adj:.2f}" width="{bar_w:.2f}" height="{bh:.2f}" '
+            f'rx="{bar_rx:.2f}" fill="#FFFFFF" class="d1-yr-bar-hover" />'
+            f'<g class="d1-pt-callout" filter="url(#d1MoShadow)">'
+            f'<rect x="{pill_x:.2f}" y="{pill_y:.2f}" width="{pill_w:.2f}" height="{pill_h}" rx="8" fill="#1E293B" />'
+            f'<text x="{pill_x + pill_w / 2:.2f}" y="{pill_y + 17.5:.2f}" text-anchor="middle" font-size="10.8">'
+            f'<tspan fill="#38BDF8" font-weight="600">{star}{html.escape(p_lbl_raw)}:</tspan> '
+            f'<tspan fill="#FFFFFF" font-weight="700">{html.escape(pill_val)}</tspan>'
+            f'</text>'
+            f'</g>'
+            f'<rect x="{cx - slot_w / 2:.2f}" y="{plot_t:.2f}" width="{max(6.0, slot_w):.2f}" '
+            f'height="{plot_h:.2f}" fill="transparent" />'
+            f'</g>'
+        )
+
+    return f"""
+    <svg viewBox="0 0 {vw} {vh}" class="d1-svg d1-interactive-svg" role="img" aria-label="Total Pesanan per Bulan">
+      <defs>
+        <linearGradient id="d1MoGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#38BDF8" />
+          <stop offset="100%" stop-color="#2563EB" />
+        </linearGradient>
+        <linearGradient id="d1MoPeakGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#4F46E5" />
+          <stop offset="100%" stop-color="#312E81" />
+        </linearGradient>
+        <linearGradient id="d1MoLatestGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#7DD3FC" />
+          <stop offset="100%" stop-color="#0284C7" />
+        </linearGradient>
+        <filter id="d1MoShadow" x="-15%" y="-20%" width="130%" height="150%">
           <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.20" />
         </filter>
       </defs>
@@ -1354,6 +1602,7 @@ def build_dashboard1_html(
     treemap_rows: list[dict],
     teknik_orders: list[dict],
     current_year: int | None = None,
+    monthly_orders: list[dict] | None = None,
 ) -> str:
     """Rakit keseluruhan tata letak kartu KPI, 5 visualisasi, insight bisnis, serta stylesheet CSS
     Dashboard 1 (template HTML/CSS ini dirancang ulang dengan bantuan Gen AI agar tampil modern
@@ -1361,6 +1610,7 @@ def build_dashboard1_html(
     if current_year is None:
         current_year = int(pd.Timestamp.today().year)
 
+    resolved_monthly_orders = list(monthly_orders) if monthly_orders is not None else []
     cur = cmp["current"]
     chg = cmp["change_pct"]
     prev_tip = f"Pembanding: {cmp['previous_start']:%d/%m/%Y} – {cmp['previous_end']:%d/%m/%Y}"
@@ -1371,6 +1621,7 @@ def build_dashboard1_html(
         treemap_rows=treemap_rows,
         teknik_orders=teknik_orders,
         current_year=current_year,
+        monthly_orders=resolved_monthly_orders,
     )
 
     # Ikon SVG untuk 4 kartu KPI Dashboard 1
@@ -1414,7 +1665,60 @@ def build_dashboard1_html(
     trend_svg = _build_full_trend_svg(trend)
     trend_ins_html = _render_insight_box(insights["trend"])
 
-    # ---- Panel Baris 1 Kanan: Total Pesanan per Tahun ----
+    # ---- Panel Baris 1 Kanan: Volume Pesanan (Toggle Bulanan | Tahunan) ----
+    # Hitung jumlah tahun unik aktif pada data:
+    # - Jika tahun unik == 1 -> default otomatis ke "Bulanan"
+    # - Jika tahun unik > 1  -> default otomatis ke "Tahunan" (tetap dapat diklik manual kapan saja)
+    active_years = {
+        str(x["period"]).split("-")[0]
+        for x in yearly
+        if float(x.get("value", 0)) > 0
+    } | {
+        str(x["period"]).split("-")[0]
+        for x in resolved_monthly_orders
+        if float(x.get("value", 0)) > 0
+    }
+    if not active_years:
+        active_years = {
+            str(x["period"]).split("-")[0] for x in yearly if x.get("period")
+        } | {
+            str(x["period"]).split("-")[0] for x in resolved_monthly_orders if x.get("period")
+        }
+    n_unique_years = len(active_years)
+    default_orders_monthly = n_unique_years == 1
+
+    ord_sig = (
+        f"ny={n_unique_years}|"
+        + ",".join(f"{x['period']}:{x['value']}" for x in yearly)
+        + "|"
+        + ",".join(f"{x['period']}:{x['value']}" for x in resolved_monthly_orders)
+    )
+    ord_uid = hashlib.md5(ord_sig.encode("utf-8")).hexdigest()[:8]
+    mo_radio_id = f"d1-ord-mo-{ord_uid}"
+    yr_radio_id = f"d1-ord-yr-{ord_uid}"
+    mo_checked = " checked" if default_orders_monthly else ""
+    yr_checked = "" if default_orders_monthly else " checked"
+
+    mo_periods = [str(x["period"]) for x in resolved_monthly_orders]
+    mo_sub = (
+        f"Rekap pesanan unik bulanan ({_period_range_text(mo_periods)})"
+        if mo_periods
+        else "Rekap pesanan unik bulanan"
+    )
+    mo_active_cnt = sum(1 for x in resolved_monthly_orders if int(x["value"]) > 0)
+    mo_avg_txt = _orders_avg_label([int(x["value"]) for x in resolved_monthly_orders], "bln")
+    mo_avg_badge = (
+        f'<span class="d1-avg-pill"><span class="d1-avg-dash"></span><span>{html.escape(mo_avg_txt)}</span></span>'
+        if mo_avg_txt else ""
+    )
+    mo_meta_badge = (
+        f'<span class="d1-ord-meta-pill">{mo_active_cnt} bln aktif</span>'
+        if resolved_monthly_orders
+        else ""
+    )
+    monthly_orders_svg = _build_monthly_orders_svg(resolved_monthly_orders)
+    monthly_orders_ins_html = _render_insight_box(insights["monthly_orders"])
+
     if yearly:
         y_first, y_last = yearly[0]["period"], yearly[-1]["period"]
         yr_sub = f"Rekap pesanan unik tahunan ({y_first} — {y_last})" if y_first != y_last else f"Tahun {y_first}"
@@ -1423,6 +1727,11 @@ def build_dashboard1_html(
         yr_sub = "Rekap pesanan unik tahunan"
         has_ongoing_yr = False
 
+    yr_avg_txt = _orders_avg_label([int(x["value"]) for x in yearly], "thn")
+    yr_avg_badge = (
+        f'<span class="d1-avg-pill"><span class="d1-avg-dash"></span><span>{html.escape(yr_avg_txt)}</span></span>'
+        if yr_avg_txt else ""
+    )
     ongoing_badge = (
         f'<span class="d1-ongoing-pill">* {current_year} berjalan</span>'
         if has_ongoing_yr else ""
@@ -1682,12 +1991,32 @@ def build_dashboard1_html(
     margin-bottom: 4px;
     flex-wrap: wrap;
   }}
+  .d1-summary-bar-between {{
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }}
+  .d1-summary-left {{
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }}
+  .d1-summary-right {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }}
   .d1-cyan-dot {{
     width: 9px;
     height: 9px;
     border-radius: 50%;
     background: #38BDF8;
     display: inline-block;
+    flex-shrink: 0;
   }}
   .d1-sum-lbl {{
     font-size: 12px;
@@ -1709,15 +2038,138 @@ def build_dashboard1_html(
     border-radius: 8px;
     white-space: nowrap;
   }}
+  .d1-avg-pill,
+  .d1-ongoing-pill,
+  .d1-ord-meta-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 23px;
+    padding: 0 9px;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    border-radius: 999px;
+    white-space: nowrap;
+  }}
+  .d1-avg-pill {{
+    background: #FFFBEB;
+    border: 1px solid #FCD34D;
+    color: #92400E;
+  }}
+  .d1-avg-dash {{
+    width: 12px;
+    height: 0;
+    border-top: 1.8px dashed #D97706;
+    display: inline-block;
+    flex-shrink: 0;
+  }}
   .d1-ongoing-pill {{
     background: #FFFBEB;
     border: 1px solid #FDE68A;
     color: #B45309;
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 3px 9px;
-    border-radius: 999px;
+  }}
+  .d1-ord-meta-pill {{
+    background: #EFF6FF;
+    border: 1px solid #DBEAFE;
+    color: #1E3A8A;
+  }}
+
+  /* Segmented Radio Toggle Pojok Kartu: Bulanan | Tahunan */
+  @keyframes d1OrdFadeIn {{
+    from {{ opacity: 0; transform: translateY(2px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
+  }}
+  .d1-ord-panel {{
+    position: relative;
+    justify-content: flex-start;
+  }}
+  .d1-ord-radio {{
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+    width: 0;
+    height: 0;
+  }}
+  .d1-panel-head-orders {{
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }}
+  @media (max-width: 420px) {{
+    .d1-panel-head-orders {{
+      flex-wrap: wrap;
+    }}
+  }}
+  .d1-ord-head-mo,
+  .d1-ord-head-yr {{
+    display: none;
+    min-width: 0;
+    flex: 1;
+  }}
+  .d1-ord-view {{
+    display: none;
+    flex-direction: column;
+    justify-content: space-between;
+    flex: 1;
+    animation: d1OrdFadeIn 0.2s ease;
+  }}
+  .d1-seg-wrap {{
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 2.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+  }}
+  .d1-seg-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4.5px 9.5px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.2;
+    color: #64748B;
+    border-radius: 7.5px;
+    cursor: pointer;
+    user-select: none;
     white-space: nowrap;
+    transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  }}
+  .d1-seg-btn:hover {{
+    color: #1E293B;
+    background: rgba(255, 255, 255, 0.6);
+  }}
+  .d1-seg-dot {{
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 50%;
+    background: #CBD5E1;
+    flex-shrink: 0;
+    transition: background 0.16s ease, box-shadow 0.16s ease;
+  }}
+  .d1-ord-mode-mo:checked ~ .d1-panel-head .d1-ord-head-mo,
+  .d1-ord-mode-yr:checked ~ .d1-panel-head .d1-ord-head-yr {{
+    display: block;
+  }}
+  .d1-ord-mode-mo:checked ~ .d1-ord-view-mo,
+  .d1-ord-mode-yr:checked ~ .d1-ord-view-yr {{
+    display: flex;
+  }}
+  .d1-ord-mode-mo:checked ~ .d1-panel-head .d1-seg-btn-mo,
+  .d1-ord-mode-yr:checked ~ .d1-panel-head .d1-seg-btn-yr {{
+    background: #FFFFFF;
+    color: #312E81;
+    font-weight: 700;
+    box-shadow: 0 1px 3px rgba(49, 46, 129, 0.12), 0 0 0 1px rgba(199, 210, 254, 0.75);
+  }}
+  .d1-ord-mode-mo:checked ~ .d1-panel-head .d1-seg-btn-mo .d1-seg-dot,
+  .d1-ord-mode-yr:checked ~ .d1-panel-head .d1-seg-btn-yr .d1-seg-dot {{
+    background: #4F46E5;
+    box-shadow: 0 0 0 2px #E0E7FF;
   }}
 
   /* SVG Interactivity */
@@ -1761,6 +2213,13 @@ def build_dashboard1_html(
   }}
   .d1-pt-group:hover .d1-yr-bar-hover {{
     opacity: 0.14;
+  }}
+  .d1-mo-slot-hover {{
+    fill-opacity: 0;
+    transition: fill-opacity 0.14s ease;
+  }}
+  .d1-pt-group:hover .d1-mo-slot-hover {{
+    fill-opacity: 0.05;
   }}
 
   /* Donut Bersih & Tenang Tanpa Progress Bar (Ramah Admin/Owner UMKM) */
@@ -2514,24 +2973,62 @@ def build_dashboard1_html(
       {trend_ins_html}
     </div>
 
-    <div class="d1-card d1-panel">
-      <div>
-        <div class="d1-panel-head">
-          <div>
-            <h3 class="d1-h-title">Total Pesanan per Tahun</h3>
-            <p class="d1-h-sub">{html.escape(yr_sub)}</p>
-          </div>
-          {ongoing_badge}
+    <div class="d1-card d1-panel d1-ord-panel">
+      <input type="radio" name="d1_ord_mode_{ord_uid}" id="{mo_radio_id}" class="d1-ord-radio d1-ord-mode-mo"{mo_checked} />
+      <input type="radio" name="d1_ord_mode_{ord_uid}" id="{yr_radio_id}" class="d1-ord-radio d1-ord-mode-yr"{yr_checked} />
+      <div class="d1-panel-head d1-panel-head-orders">
+        <div class="d1-ord-head-mo">
+          <h3 class="d1-h-title">Total Pesanan per Bulan</h3>
+          <p class="d1-h-sub">{html.escape(mo_sub)}</p>
         </div>
-        <div class="d1-divider"></div>
-        <div class="d1-summary-bar">
-          <span class="d1-cyan-dot" style="background:#312E81;"></span>
-          <span class="d1-sum-lbl">Akumulasi Pesanan</span>
-          <span class="d1-sum-val">{html.escape(fmt_angka(n_ord))} pesanan</span>
+        <div class="d1-ord-head-yr">
+          <h3 class="d1-h-title">Total Pesanan per Tahun</h3>
+          <p class="d1-h-sub">{html.escape(yr_sub)}</p>
         </div>
-        {yearly_svg}
+        <div class="d1-seg-wrap" role="radiogroup" aria-label="Mode periode grafik pesanan">
+          <label for="{mo_radio_id}" class="d1-seg-btn d1-seg-btn-mo" title="Tampilkan total pesanan per bulan">
+            <span class="d1-seg-dot"></span>Bulanan
+          </label>
+          <label for="{yr_radio_id}" class="d1-seg-btn d1-seg-btn-yr" title="Tampilkan total pesanan per tahun">
+            <span class="d1-seg-dot"></span>Tahunan
+          </label>
+        </div>
       </div>
-      {yearly_ins_html}
+      <div class="d1-divider"></div>
+      <div class="d1-ord-view d1-ord-view-mo">
+        <div>
+          <div class="d1-summary-bar d1-summary-bar-between">
+            <span class="d1-summary-left">
+              <span class="d1-cyan-dot" style="background:#2563EB;"></span>
+              <span class="d1-sum-lbl">Akumulasi Pesanan</span>
+              <span class="d1-sum-val">{html.escape(fmt_angka(n_ord))} pesanan</span>
+            </span>
+            <span class="d1-summary-right">
+              {mo_avg_badge}
+              {mo_meta_badge}
+            </span>
+          </div>
+          {monthly_orders_svg}
+        </div>
+        {monthly_orders_ins_html}
+      </div>
+      <div class="d1-ord-view d1-ord-view-yr">
+        <div>
+          <div class="d1-summary-bar d1-summary-bar-between">
+            <span class="d1-summary-left">
+              <span class="d1-cyan-dot" style="background:#312E81;"></span>
+              <span class="d1-sum-lbl">Akumulasi Pesanan</span>
+              <span class="d1-sum-val">{html.escape(fmt_angka(n_ord))} pesanan</span>
+            </span>
+            <span class="d1-summary-right">
+              {yr_avg_badge}
+              {ongoing_badge}
+            </span>
+          </div>
+          {yearly_svg}
+        </div>
+        {yearly_ins_html}
+      </div>
     </div>
   </div>
 
