@@ -24,6 +24,8 @@ from __future__ import annotations
 import hashlib
 import html
 import math
+from datetime import date, datetime, timedelta, timezone
+
 import pandas as pd
 
 from dashboard.dashboard2_ui import (
@@ -505,6 +507,52 @@ def compute_dashboard1_insights(
 
 
 # ---------- Komponen Rendering HTML / CSS / SVG (Redesign UI Streamlit dibantu Gen AI) ----------
+WIB = timezone(timedelta(hours=7), name="WIB")
+HARI_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+
+
+def _fmt_tanggal_id(dt: date | datetime | pd.Timestamp, with_day: bool = False) -> str:
+    """Format tanggal ke gaya Indonesia, mis. '17 Des 2026' atau 'Kamis, 17 Des 2026'."""
+    txt = f"{dt.day} {BULAN_SINGKAT[dt.month - 1]} {dt.year}"
+    return f"{HARI_ID[dt.weekday()]}, {txt}" if with_day else txt
+
+
+def _build_last_update_html(
+    last_updated: datetime | pd.Timestamp | None,
+    latest_order_date: date | datetime | pd.Timestamp | None,
+) -> str:
+    """Strip informasi 'Last Update' data: waktu sinkronisasi data dari sumber (API/mock) dan
+    tanggal transaksi terakhir yang tercatat, agar pengguna tahu seberapa mutakhir angka di dasbor."""
+    parts: list[str] = []
+    if last_updated is not None and not pd.isna(last_updated):
+        ts = pd.Timestamp(last_updated)
+        ts = ts.tz_localize(WIB) if ts.tzinfo is None else ts.tz_convert(WIB)
+        parts.append(
+            '<span class="d1-upd-item" title="Waktu data terakhir diambil dari sumber data">'
+            '<span class="d1-upd-dot"></span>'
+            '<span class="d1-upd-lbl">Last update:</span> '
+            f'<b>{html.escape(_fmt_tanggal_id(ts, with_day=True))} · {ts:%H:%M} WIB</b>'
+            '</span>'
+        )
+    if latest_order_date is not None and not pd.isna(latest_order_date):
+        od = pd.Timestamp(latest_order_date)
+        parts.append(
+            '<span class="d1-upd-item" title="Tanggal pesanan terbaru yang tercatat pada data">'
+            '<span class="d1-upd-lbl">Transaksi terakhir:</span> '
+            f'<b>{html.escape(_fmt_tanggal_id(od))}</b>'
+            '</span>'
+        )
+    if not parts:
+        return ""
+    ico = (
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+        '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>'
+    )
+    sep = '<span class="d1-upd-sep">|</span>'
+    return f'<div class="d1-update-bar"><span class="d1-upd-ico">{ico}</span>{sep.join(parts)}</div>'
+
+
 def _render_insight_box(info: dict[str, str]) -> str:
     """Bungkus hasil teks insight Data Science ke komponen kotak alert HTML bertema warna status."""
     tone = info.get("tone", "info")
@@ -1603,6 +1651,8 @@ def build_dashboard1_html(
     teknik_orders: list[dict],
     current_year: int | None = None,
     monthly_orders: list[dict] | None = None,
+    last_updated: datetime | pd.Timestamp | None = None,
+    latest_order_date: date | datetime | pd.Timestamp | None = None,
 ) -> str:
     """Rakit keseluruhan tata letak kartu KPI, 5 visualisasi, insight bisnis, serta stylesheet CSS
     Dashboard 1 (template HTML/CSS ini dirancang ulang dengan bantuan Gen AI agar tampil modern
@@ -1809,6 +1859,8 @@ def build_dashboard1_html(
     else:
         top_tek_badge = "Top: -"
 
+    update_bar_html = _build_last_update_html(last_updated, latest_order_date)
+
     return f"""
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
@@ -1835,6 +1887,41 @@ def build_dashboard1_html(
   }}
   .d1-card:hover {{
     box-shadow: 0 6px 18px rgba(15, 23, 42, 0.05);
+  }}
+
+  /* Strip Informasi Last Update Data */
+  .d1-update-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px 10px;
+    font-size: 11.5px;
+    color: #64748B;
+    margin: 0 2px 10px 2px;
+  }}
+  .d1-upd-ico {{
+    display: inline-flex;
+    color: #312E81;
+  }}
+  .d1-upd-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }}
+  .d1-upd-item b {{
+    color: #0F172A;
+    font-weight: 700;
+  }}
+  .d1-upd-dot {{
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10B981;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  }}
+  .d1-upd-sep {{
+    color: #CBD5E1;
   }}
 
   /* 4 Kartu KPI */
@@ -2913,6 +3000,7 @@ def build_dashboard1_html(
 </style>
 
 <div class="d1-root" id="d1-dashboard-root">
+  {update_bar_html}
   <div class="d1-kpi-grid">
     <div class="d1-card d1-kpi-card">
       <div class="d1-kpi-top">

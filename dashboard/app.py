@@ -102,14 +102,19 @@ ALL_FILTER_PREFIXES = ("sb", "d1", "d2")
 # dengan request HTTP berulang. Jika operator baru menginput transaksi, cache dapat dihapus instan
 # melalui tombol "Refresh".
 @st.cache_data(ttl=300, show_spinner="Mengambil data...")
-def load_data() -> pd.DataFrame:
-    """Muat dataset pesanan dari sumber aktif dan jalankan normalisasi tipe/imputasi kategori."""
-    return calc.clean(get_order_items())
+def load_data() -> tuple[pd.DataFrame, pd.Timestamp]:
+    """Muat dataset pesanan dari sumber aktif dan jalankan normalisasi tipe/imputasi kategori.
+
+    Turut mengembalikan waktu pengambilan data (WIB) yang ikut tersimpan di cache, sehingga label
+    "Last update" di dasbor mencerminkan kapan data benar-benar terakhir diambil dari sumber.
+    """
+    fetched_at = pd.Timestamp.now(tz=d1_ui.WIB)
+    return calc.clean(get_order_items()), fetched_at
 
 
 # ---------- Akuisisi Data & Penanganan Kegagalan Awal ----------
 try:
-    raw = load_data()
+    raw, data_fetched_at = load_data()
 except (requests.RequestException, OSError, ValueError) as e:
     # Tangkap kegagalan koneksi API atau format payload secara terkontrol tanpa menampilkan stack trace mentah.
     st.error(f"Gagal memuat data: {e}")
@@ -434,6 +439,8 @@ def render_dashboard1_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
         treemap_rows=tm_rows,
         teknik_orders=teknik_ord,
         monthly_orders=monthly_ord,
+        last_updated=data_fetched_at,
+        latest_order_date=raw_df["order_date"].max(),
     )
     _mount_custom_html(markup, fallback_height=1060)
 
