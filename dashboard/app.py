@@ -20,6 +20,7 @@ Mendukung dua mode pemanggilan:
 - Mode integrasi headless (`?view=1` atau `?view=2`): menyembunyikan elemen kerangka Streamlit
   agar dashboard dapat disematkan secara mulus ke dalam `<iframe>` aplikasi Web OMS utama.
 """
+import importlib
 import sys
 from pathlib import Path
 
@@ -39,8 +40,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from core import calculations as calc
-from core.data_source import get_order_items, is_mock_mode
-from dashboard.dashboard1_ui import build_dashboard1_html
+from core import data_source as ds
+import dashboard.dashboard1_ui as d1_ui
 from dashboard.dashboard2_ui import (
     STATUS_META,
     build_dashboard2_html,
@@ -51,6 +52,30 @@ from dashboard.dashboard2_ui import (
     summarize_filter_selection,
     wrap_for_streamlit_html,
 )
+
+# Jaga kompatibilitas hot-reload Streamlit: muat ulang modul internal apabila file sumbernya di disk
+# baru saja diperbarui saat proses server Streamlit sudah berjalan.
+def _hot_reload_if_updated(mod):
+    src = getattr(mod, "__file__", None)
+    if not src:
+        return mod
+    try:
+        mtime = Path(src).stat().st_mtime
+    except OSError:
+        return mod
+    if getattr(mod, "_LOADED_MTIME", None) != mtime:
+        mod = importlib.reload(mod)
+        mod._LOADED_MTIME = mtime
+    return mod
+
+
+ds = _hot_reload_if_updated(ds)
+calc = _hot_reload_if_updated(calc)
+d1_ui = _hot_reload_if_updated(d1_ui)
+get_order_items = ds.get_order_items
+is_mock_mode = ds.is_mock_mode
+reload_dotenv = ds.reload_dotenv
+build_dashboard1_html = d1_ui.build_dashboard1_html
 
 # Konfigurasi halaman wajib dipanggil sebagai perintah Streamlit pertama.
 # `layout="wide"` memaksimalkan ruang horizontal untuk kartu KPI multi-kolom dan grafik berdampingan.
@@ -89,6 +114,7 @@ except (requests.RequestException, OSError, ValueError) as e:
     # Tangkap kegagalan koneksi API atau format payload secara terkontrol tanpa menampilkan stack trace mentah.
     st.error(f"Gagal memuat data: {e}")
     if st.button("Coba Lagi", type="primary"):
+        reload_dotenv(override=True)
         load_data.clear()
         st.rerun()
     st.stop()
@@ -334,6 +360,7 @@ def render_themed_filter_bar(prefix: str) -> None:
                     width="stretch",
                     help="Ambil ulang data terbaru dari sumber data",
                 ):
+                    reload_dotenv(override=True)
                     load_data.clear()
                     st.rerun()
 
@@ -393,6 +420,7 @@ def render_dashboard1_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
 
     cmp = calc.kpi_comparison(raw_df, start_dt, end_dt, status_list, produk_list, teknik_list)
     trend = calc.sales_trend(d_df)
+    monthly_ord = calc.orders_per_month(d_df)
     yearly = calc.orders_per_year(d_df)
     prod_qty = calc.share_by(d_df, "produk", "quantity")
     tm_rows = calc.treemap(d_df)
@@ -405,6 +433,7 @@ def render_dashboard1_section(raw_df: pd.DataFrame, d_df: pd.DataFrame,
         prod_qty=prod_qty,
         treemap_rows=tm_rows,
         teknik_orders=teknik_ord,
+        monthly_orders=monthly_ord,
     )
     _mount_custom_html(markup, fallback_height=1060)
 
@@ -512,6 +541,7 @@ st.sidebar.multiselect(
 )
 
 if st.sidebar.button("Refresh data"):
+    reload_dotenv(override=True)
     load_data.clear()
     st.rerun()
 
