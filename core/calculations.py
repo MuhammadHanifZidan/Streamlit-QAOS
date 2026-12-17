@@ -144,6 +144,18 @@ def sales_trend(d: pd.DataFrame) -> list[dict]:
     return [{"period": p.strftime("%Y-%m"), "value": float(v)} for p, v in s.items()]
 
 
+def orders_per_month(d: pd.DataFrame) -> list[dict]:
+    """Hitung volume pesanan unik bulanan dengan pengisian bulan kosong (zero-filling).
+
+    Digunakan saat mode grafik volume pesanan diatur ke tampilan Bulanan (default otomatis
+    ketika histori data yang dianalisis masih berada dalam satu tahun kalender).
+    """
+    if d.empty:
+        return []
+    s = d.set_index("order_date")["order_id"].resample("MS").nunique()
+    return [{"period": p.strftime("%Y-%m"), "value": int(v)} for p, v in s.items()]
+
+
 def orders_per_year(d: pd.DataFrame) -> list[dict]:
     """Hitung volume pesanan unik tahunan untuk analisis pertumbuhan Year-over-Year (YoY)."""
     if d.empty:
