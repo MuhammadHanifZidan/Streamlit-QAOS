@@ -76,6 +76,17 @@ def test_yearly_orders_fills_gap_and_counts_unique():
     assert [x["value"] for x in y] == [1, 0, 1]
 
 
+def test_monthly_orders_fills_gap_and_counts_unique():
+    df = _df([
+        dict(order_id=1, order_date="2026-01-10", quantity=1, line_total=10.0),
+        dict(order_id=1, order_date="2026-01-10", quantity=3, line_total=30.0),  # order sama, 2 item
+        dict(order_id=2, order_date="2026-03-15", quantity=2, line_total=20.0),
+    ])
+    m = c.orders_per_month(c.apply_filters(df))
+    assert [x["period"] for x in m] == ["2026-01", "2026-02", "2026-03"]
+    assert [x["value"] for x in m] == [1, 0, 1]
+
+
 def test_share_top_n_groups_rest():
     rows = [dict(order_id=i, order_date="2025-01-10", quantity=i + 1, line_total=1.0, produk=f"P{i}")
             for i in range(10)]
@@ -96,7 +107,7 @@ def test_empty_inputs_do_not_crash():
     d = c.apply_filters(generate_mock_order_items(), start="2100-01-01")
     assert d.empty
     assert c.kpi(d)["avg_order_value"] == 0.0
-    assert c.sales_trend(d) == [] and c.orders_per_year(d) == []
+    assert c.sales_trend(d) == [] and c.orders_per_month(d) == [] and c.orders_per_year(d) == []
     assert c.share_by(d, "produk") == [] and c.treemap(d) == []
 
 
@@ -106,6 +117,7 @@ def test_mock_end_to_end():
     assert abs(sum(x["value"] for x in c.sales_trend(d)) - d["line_total"].sum()) < 1
     assert abs(sum(x["value"] for x in c.treemap(d)) - d["line_total"].sum()) < 1
     assert sum(x["value"] for x in c.orders_per_year(d)) == c.kpi(d)["total_pesanan"]
+    assert sum(x["value"] for x in c.orders_per_month(d)) == c.kpi(d)["total_pesanan"]
 
 
 # ---------- tab Ringkasan (Alternatif) ----------
