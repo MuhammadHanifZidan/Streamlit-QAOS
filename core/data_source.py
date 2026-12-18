@@ -18,9 +18,9 @@ Tiga pilar rekayasa & tata kelola data pada modul ini:
    batas akuisisi sebelum masuk ke memori aplikasi atau cache, karena seluruh kebutuhan
    analitik bisnis hanya memerlukan agregasi non-personal.
 3. Ketahanan Integrasi & Transparansi Sumber Data:
-   Menangani autentikasi JWT secara otomatis (termasuk pembaruan token saat kedaluwarsa / HTTP 401)
-   serta menyediakan penanda `is_mock_mode()` agar antarmuka wajib memberi tahu pengguna
-   secara eksplisit apabila angka yang tampil berasal dari dataset simulasi.
+   Menangani autentikasi API Key (`x-api-key`) maupun JWT secara otomatis (termasuk pembaruan
+   token saat kedaluwarsa / HTTP 401) serta menyediakan penanda `is_mock_mode()` agar antarmuka
+   wajib memberi tahu pengguna secara eksplisit apabila angka yang tampil berasal dari dataset simulasi.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 # - `Any`: anotasi tipe untuk payload JSON mentah yang strukturnya bersifat dinamis sebelum divalidasi.
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -115,15 +116,34 @@ _CACHED_LOGIN_TOKEN: str = ""
 _load_dotenv(_DOTENV_PATH)
 
 
+def _get_config(key: str, default: str = "") -> str:
+    """Baca konfigurasi dari environment variable (`.env` / OS), dengan fallback aman ke `st.secrets`
+    saat aplikasi dideploy di Streamlit Community Cloud."""
+    val = os.getenv(key)
+    if val is not None and val.strip() != "":
+        return val.strip()
+    st_mod = sys.modules.get("streamlit")
+    if st_mod is not None:
+        try:
+            runtime = getattr(st_mod, "runtime", None)
+            if runtime is not None and runtime.exists() and key in st_mod.secrets:
+                s_val = st_mod.secrets[key]
+                if s_val is not None and str(s_val).strip() != "":
+                    return str(s_val).strip()
+        except Exception:
+            pass
+    return default
+
+
 def is_mock_mode() -> bool:
     """Periksa apakah sumber data aktif diarahkan ke generator simulasi (`mock`).
 
-    Dievaluasi secara dinamis dari environment variable agar perubahan variabel saat pengujian
-    (`monkeypatch` di `pytest`) maupun perubahan file `.env` langsung terbaca tanpa restart.
+    Dievaluasi secara dinamis dari environment variable / Streamlit Secrets agar perubahan variabel
+    saat pengujian (`monkeypatch` di `pytest`) maupun perubahan file `.env` langsung terbaca tanpa restart.
     """
     _refresh_dotenv_if_modified()
-    use_mock = os.getenv("USE_MOCK", "false").strip().lower() == "true"
-    source = os.getenv("DATA_SOURCE", "mock" if use_mock else "api").strip().lower()
+    use_mock = _get_config("USE_MOCK", "false").lower() == "true"
+    source = _get_config("DATA_SOURCE", "mock" if use_mock else "api").lower()
     return use_mock or source == "mock"
 
 
@@ -138,6 +158,8 @@ def get_active_data_source() -> str:
 USE_MOCK = is_mock_mode()
 DATA_SOURCE = get_active_data_source()
 EXPRESS_URL = os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
+DS_SERVICE_API_KEY = os.getenv("DS_SERVICE_API_KEY", "") or os.getenv("EXPRESS_API_KEY", "")
+EXPRESS_API_KEY = DS_SERVICE_API_KEY
 EXPRESS_TOKEN = os.getenv("EXPRESS_TOKEN", "")
 
 # Kontrak skema output (1 baris = 1 item pesanan / order line-item).
@@ -642,14 +664,16 @@ def load_from_api(
     start=None,
     end=None,
     timeout: int = 15,
+    api_key: str | None = None,
 ) -> pd.DataFrame:
-    """Tarik data pesanan dari REST API backend dengan dukungan auto-login & pemulihan token kedaluwarsa.
+    """Tarik data pesanan dari REST API backend dengan dukungan API Key (`x-api-key`), JWT, & auto-login.
 
     Alur ketahanan koneksi:
-    1. Gunakan `EXPRESS_TOKEN` statis bila dikonfigurasi, atau reuse `_CACHED_LOGIN_TOKEN`.
-    2. Jika token belum tersedia namun kredensial (`EXPRESS_EMAIL` & `EXPRESS_PASSWORD`) diisi,
-       lakukan login otomatis terlebih dahulu.
-    3. Jika request mengembalikan `HTTP 401` karena token di cache sudah kedaluwarsa (expired),
+    1. Prioritaskan `DS_SERVICE_API_KEY` (atau alias `EXPRESS_API_KEY`) melalui header `x-api-key`
+       bila dikonfigurasi (akses antar-layanan tanpa terpengaruh pergantian password akun admin).
+    2. Jika API Key tidak diisi (atau ditolak 401 sementara kredensial cadangan tersedia), gunakan
+       `EXPRESS_TOKEN` statis, `_CACHED_LOGIN_TOKEN`, atau login otomatis (`EXPRESS_EMAIL` & `EXPRESS_PASSWORD`).
+    3. Jika request JWT mengembalikan `HTTP 401` karena token di cache sudah kedaluwarsa (expired),
        invalidasi cache token dan lakukan satu kali percobaan ulang (single retry) dengan token baru.
     4. Bungkus kegagalan jaringan (`ConnectionError`) dan autentikasi (`HTTPError`) dengan pesan
        diagnostik yang jelas agar mudah ditelusuri saat troubleshooting.
@@ -657,26 +681,47 @@ def load_from_api(
     global _CACHED_LOGIN_TOKEN
     _refresh_dotenv_if_modified()
 
-    resolved_base = base_url if base_url is not None else os.getenv("EXPRESS_URL", DEFAULT_EXPRESS_URL)
-    endpoint = os.getenv("EXPRESS_ORDERS_ENDPOINT", "")
+    resolved_base = base_url if base_url is not None else _get_config("EXPRESS_URL", DEFAULT_EXPRESS_URL)
+    endpoint = _get_config("EXPRESS_ORDERS_ENDPOINT", "")
     url = _build_orders_url(resolved_base, endpoint)
 
-    explicit_token = token if token is not None else os.getenv("EXPRESS_TOKEN", "").strip()
-    identifier = (os.getenv("EXPRESS_EMAIL") or os.getenv("EXPRESS_IDENTIFIER") or "").strip()
-    password = os.getenv("EXPRESS_PASSWORD", "").strip()
+    resolved_api_key = (
+        api_key.strip()
+        if api_key is not None
+        else (_get_config("DS_SERVICE_API_KEY") or _get_config("EXPRESS_API_KEY"))
+    )
+    explicit_token = token.strip() if token is not None else _get_config("EXPRESS_TOKEN")
+    identifier = _get_config("EXPRESS_EMAIL") or _get_config("EXPRESS_IDENTIFIER")
+    password = _get_config("EXPRESS_PASSWORD")
 
-    auth_token = explicit_token or _CACHED_LOGIN_TOKEN
+    auth_token = "" if resolved_api_key else (explicit_token or _CACHED_LOGIN_TOKEN)
 
     try:
-        if not auth_token and identifier and password:
+        if not resolved_api_key and not auth_token and identifier and password:
             auth_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
 
         params = {k: v for k, v in {"start": start, "end": end}.items() if v is not None and v != ""}
-        headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        headers: dict[str, str] = {}
+        if resolved_api_key:
+            headers["x-api-key"] = resolved_api_key
+        elif auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
 
         resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        # Fallback opsional: jika x-api-key ditolak 401 namun kredensial cadangan tersedia di env/secrets.
+        if resp.status_code == 401 and resolved_api_key and (explicit_token or (identifier and password)):
+            fallback_token = explicit_token or _CACHED_LOGIN_TOKEN
+            if not fallback_token and identifier and password:
+                fallback_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
+            if fallback_token:
+                resp = requests.get(
+                    url,
+                    params=params,
+                    headers={"Authorization": f"Bearer {fallback_token}"},
+                    timeout=timeout,
+                )
         # Mekanisme self-healing saat token hasil login otomatis sudah melewati masa berlaku (TTL JWT habis).
-        if resp.status_code == 401 and not explicit_token and identifier and password:
+        elif resp.status_code == 401 and not resolved_api_key and not explicit_token and identifier and password:
             _CACHED_LOGIN_TOKEN = ""
             auth_token = _login_for_token(resolved_base, identifier, password, timeout=timeout)
             headers = {"Authorization": f"Bearer {auth_token}"}
@@ -688,12 +733,28 @@ def load_from_api(
             f"Pastikan server backend sudah berjalan (mis. port 5000)."
         ) from exc
     except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 401 and "Login otomatis ke" not in str(exc):
-            raise requests.HTTPError(
-                f"Akses ke {url} membutuhkan autentikasi (401). "
-                f"Isi EXPRESS_TOKEN atau EXPRESS_EMAIL & EXPRESS_PASSWORD pada file .env.",
-                response=exc.response,
-            ) from exc
+        if exc.response is not None and exc.response.status_code in (401, 403) and "Login otomatis ke" not in str(exc):
+            detail = ""
+            try:
+                err_json = exc.response.json()
+                if isinstance(err_json, dict):
+                    detail = str(err_json.get("message") or err_json.get("error") or "").strip()
+            except ValueError:
+                detail = ""
+            sfx = f" Pesan server: {detail}" if detail else ""
+            if resolved_api_key:
+                raise requests.HTTPError(
+                    f"Akses ke {url} menggunakan x-api-key ditolak ({exc.response.status_code}). "
+                    f"Pastikan DS_SERVICE_API_KEY sudah dipasang & di-redeploy di server backend, "
+                    f"serta cocok dengan nilai di .env / Streamlit Secrets.{sfx}",
+                    response=exc.response,
+                ) from exc
+            if exc.response.status_code == 401:
+                raise requests.HTTPError(
+                    f"Akses ke {url} membutuhkan autentikasi (401). "
+                    f"Isi DS_SERVICE_API_KEY, EXPRESS_TOKEN, atau EXPRESS_EMAIL & EXPRESS_PASSWORD pada file .env.{sfx}",
+                    response=exc.response,
+                ) from exc
         raise
 
     df = normalize_api_payload(resp.json())
