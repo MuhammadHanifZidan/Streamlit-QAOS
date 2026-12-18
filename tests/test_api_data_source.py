@@ -184,6 +184,8 @@ def test_get_order_items_via_api_and_date_filter(monkeypatch):
     monkeypatch.setenv("DATA_SOURCE", "api")
     monkeypatch.setenv("USE_MOCK", "false")
     monkeypatch.setenv("EXPRESS_URL", "http://localhost:5000")
+    monkeypatch.setenv("DS_SERVICE_API_KEY", "")
+    monkeypatch.setenv("EXPRESS_API_KEY", "")
     monkeypatch.setenv("EXPRESS_TOKEN", "jwt-test-token")
 
     captured = {}
@@ -206,9 +208,45 @@ def test_get_order_items_via_api_and_date_filter(monkeypatch):
     assert nov_df["order_code"].iloc[0] == "QAOS-202611-002"
 
 
+def test_load_from_api_with_x_api_key_skips_login(monkeypatch):
+    monkeypatch.setattr(ds, "_CACHED_LOGIN_TOKEN", "")
+    monkeypatch.setenv("DATA_SOURCE", "api")
+    monkeypatch.setenv("USE_MOCK", "false")
+    monkeypatch.setenv("EXPRESS_URL", "https://smartorder-backend-neon.vercel.app")
+    monkeypatch.setenv("DS_SERVICE_API_KEY", "qaos_ds_test_key")
+    monkeypatch.setenv("EXPRESS_API_KEY", "")
+    monkeypatch.setenv("EXPRESS_TOKEN", "")
+    monkeypatch.setenv("EXPRESS_EMAIL", "admin@qaoskreasi.id")
+    monkeypatch.setenv("EXPRESS_PASSWORD", "QaosAdmin#2026")
+
+    def fail_if_login_called(*args, **kwargs):
+        raise AssertionError("Endpoint login tidak boleh dipanggil saat DS_SERVICE_API_KEY sukses (200)")
+
+    captured = {}
+
+    def fake_get(url, params=None, headers=None, timeout=15):
+        captured["url"] = url
+        captured["headers"] = headers
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = _sample_express_orders_payload()
+        return resp
+
+    monkeypatch.setattr(ds.requests, "post", fail_if_login_called)
+    monkeypatch.setattr(ds.requests, "get", fake_get)
+
+    df = ds.get_order_items()
+    assert captured["url"] == "https://smartorder-backend-neon.vercel.app/api/orders"
+    assert captured["headers"] == {"x-api-key": "qaos_ds_test_key"}
+    assert len(df) == 4
+
+
 def test_load_from_api_auto_login_and_connection_error(monkeypatch):
     monkeypatch.setattr(ds, "_CACHED_LOGIN_TOKEN", "")
     monkeypatch.setenv("EXPRESS_URL", "http://localhost:5000")
+    monkeypatch.setenv("DS_SERVICE_API_KEY", "")
+    monkeypatch.setenv("EXPRESS_API_KEY", "")
     monkeypatch.setenv("EXPRESS_TOKEN", "")
     monkeypatch.setenv("EXPRESS_EMAIL", "admin@qaoskreasi.id")
     monkeypatch.setenv("EXPRESS_PASSWORD", "QaosAdmin#2026")
