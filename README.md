@@ -134,12 +134,13 @@ Atur isi `.env` sesuai kebutuhan:
 ```env
 DATA_SOURCE=api
 EXPRESS_URL=http://localhost:5000
+DS_SERVICE_API_KEY=
 EXPRESS_TOKEN=
 EXPRESS_EMAIL=
 EXPRESS_PASSWORD=
 USE_MOCK=false
 ```
-*(Pastikan server backend API sudah berjalan di `EXPRESS_URL`. Jika endpoint API memakai proteksi login JWT, isi `EXPRESS_TOKEN` atau `EXPRESS_EMAIL` dan `EXPRESS_PASSWORD`).*
+*(Pastikan server backend API sudah berjalan di `EXPRESS_URL`. Isi `DS_SERVICE_API_KEY` untuk autentikasi menggunakan header `x-api-key`, atau gunakan `EXPRESS_TOKEN` / `EXPRESS_EMAIL` dan `EXPRESS_PASSWORD` jika menggunakan JWT).*
 
 **B. Mode Uji Coba Tanpa API (Data Dummy / Mock):**
 Jika ingin mencoba tampilan Streamlit saat server API sedang tidak menyala, ubah `USE_MOCK` menjadi `true`:
